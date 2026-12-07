@@ -61,3 +61,15 @@ impl Irq {
         self.stat & self.mask != 0
     }
 }
+
+impl Irq {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u16(self.stat);
+        w.u16(self.mask);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        self.stat = r.u16();
+        self.mask = r.u16();
+    }
+}

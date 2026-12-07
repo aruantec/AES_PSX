@@ -244,3 +244,40 @@ mod tests {
         assert!(!dma.irq_edge);
     }
 }
+
+impl Dma {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        for c in &self.ch {
+            w.u32(c.madr);
+            w.u32(c.bcr);
+            w.u32(c.chcr);
+        }
+        w.u32(self.dpcr);
+        w.u32(self.dicr);
+        w.u8(self.pending);
+        for f in &self.finishing {
+            w.bool(f.is_some());
+            w.u64(f.unwrap_or(0));
+        }
+        w.bool(self.irq_level);
+        w.bool(self.irq_edge);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        for c in &mut self.ch {
+            c.madr = r.u32();
+            c.bcr = r.u32();
+            c.chcr = r.u32();
+        }
+        self.dpcr = r.u32();
+        self.dicr = r.u32();
+        self.pending = r.u8();
+        for f in &mut self.finishing {
+            let some = r.bool();
+            let v = r.u64();
+            *f = some.then_some(v);
+        }
+        self.irq_level = r.bool();
+        self.irq_edge = r.bool();
+    }
+}

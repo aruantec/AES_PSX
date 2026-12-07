@@ -220,6 +220,7 @@ impl Cpu {
             let op = bus.fetch32(self.pc);
             if op >> 25 == 0x25 {
                 extra += self.gte.command(op);
+                self.drain_sxy_precise(bus);
             }
             self.exception(EXC_INT);
             self.cur_pc = self.pc;
@@ -569,7 +570,12 @@ impl Cpu {
             0x0E => self.set_r(rt, self.rg(rs) ^ uimm),                   // XORI
             0x0F => self.set_r(rt, uimm << 16),                           // LUI
             0x10 => self.cop0(op, bus),                                   // COP0
-            0x12 => return self.cop2(op),                                 // COP2 (GTE)
+            0x12 => {
+                // COP2 (GTE)
+                let r = self.cop2(op);
+                self.drain_sxy_precise(bus);
+                return r;
+            }
             0x20 => {
                 // LB
                 let a = self.rg(rs).wrapping_add(imm as u32);
@@ -776,6 +782,18 @@ impl Cpu {
         }
     }
 
+    /// Hand the sub-pixel SXY results a GTE command captured to the
+    /// GPU's precision ring — `vtx` searches it for the coordinate
+    /// each command word's vertex was snapped from.
+    fn drain_sxy_precise(&mut self, bus: &mut Bus) {
+        if self.gte.sxy_precise.is_empty() {
+            return;
+        }
+        for e in self.gte.sxy_precise.drain(..) {
+            bus.gpu.note_precise(e.0, e.1, e.2, e.3);
+        }
+    }
+
     fn cop2(&mut self, op: u32) -> u32 {
         let rs = (op >> 21) & 0x1F;
         let rt = ((op >> 16) & 0x1F) as u8;
@@ -802,5 +820,39 @@ impl Cpu {
             }
         }
         0
+    }
+}
+
+impl Cpu {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u32s(&self.r);
+        for v in [self.hi, self.lo, self.pc, self.next_pc, self.cur_pc, self.branch_owner] {
+            w.u32(v);
+        }
+        w.bool(self.in_delay_slot);
+        w.bool(self.took_branch_slot);
+        w.u8(self.load_delay.reg);
+        w.u32(self.load_delay.value);
+        w.u8(self.load_new.0);
+        w.u32(self.load_new.1);
+        w.u32s(&self.cop0);
+        self.gte.save_state(w);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        r.u32s(&mut self.r);
+        self.hi = r.u32();
+        self.lo = r.u32();
+        self.pc = r.u32();
+        self.next_pc = r.u32();
+        self.cur_pc = r.u32();
+        self.branch_owner = r.u32();
+        self.in_delay_slot = r.bool();
+        self.took_branch_slot = r.bool();
+        self.load_delay.reg = r.u8();
+        self.load_delay.value = r.u32();
+        self.load_new = (r.u8(), r.u32());
+        r.u32s(&mut self.cop0);
+        self.gte.load_state(r);
     }
 }

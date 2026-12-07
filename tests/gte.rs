@@ -170,6 +170,37 @@ fn sxyp_push_only() {
 }
 
 #[test]
+fn ncs_lighting_mac_unshifted() {
+    // Regression: nc_light's LCM·IR stage must leave the raw 44-bit
+    // accumulator in MAC1-3 — sar_push applies the only SAR (sf*12).
+    // Storing the pre-shifted value zeroed every lit color (Soul Blade
+    // drew all lighting-dependent geometry black).
+    let mut g = Gte::new();
+    g.data[0] = 0xF000_0000; // V0 = (0, -4096, 0)
+    g.data[1] = 0;
+    // LLM: [-607,-1962,-1530 / -1041,-980,-2124 / 0,0,0]
+    g.ctrl[8] = (-1962i16 as u16 as u32) << 16 | (-607i16 as u16 as u32);
+    g.ctrl[9] = (-1041i16 as u16 as u32) << 16 | (-1530i16 as u16 as u32);
+    g.ctrl[10] = (-2124i16 as u16 as u32) << 16 | (-980i16 as u16 as u32);
+    g.ctrl[11] = 0;
+    g.ctrl[12] = 0;
+    // BK = 1184 per channel
+    g.ctrl[13] = 1184;
+    g.ctrl[14] = 1184;
+    g.ctrl[15] = 1184;
+    // LCM: [4096,1024,1536 / 4096,842,297 / 4096,760,297]
+    g.ctrl[16] = 1024 << 16 | 4096;
+    g.ctrl[17] = 4096 << 16 | 1536;
+    g.ctrl[18] = 297 << 16 | 842;
+    g.ctrl[19] = 760 << 16 | 4096;
+    g.ctrl[20] = 297;
+    g.command(0x1E | SF); // NCS sf=1
+    // Stage1 IR = LLM·V = [1962, 980, 0]; MAC acc = BK<<12 + LCM·IR:
+    // 13889536/13711176/13630816 >>12 → 3391/3346/3327 → RGB = d3/d1/cf
+    assert_eq!(g.data[22] & 0xFF_FFFF, 0xCF_D1D3);
+}
+
+#[test]
 fn color_fifo_push() {
     let mut g = Gte::new();
     // GPF: MAC = IR*IR0 → SAR → push RGB2 = MAC/16

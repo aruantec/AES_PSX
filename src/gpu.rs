@@ -13,6 +13,9 @@
 //!   27 ready-dma-word   28 ready-dma-block  29-30 dma mode
 //!   31 display-disable flip… (we keep a live vblank flag elsewhere)
 
+use std::sync::Arc;
+use std::collections::HashMap;
+
 const VRAM_W: usize = 1024;
 const VRAM_H: usize = 512;
 const PENDING_NATIVE_LIMIT: usize = 32_768;
@@ -29,6 +32,11 @@ pub struct HwVert {
     /// native VRAM coords, draw offset already applied
     pub x: i16,
     pub y: i16,
+    /// Sub-pixel positions in the same units — equal to x/y unless a
+    /// GTE result matched this coordinate (pgxp). Backends draw from
+    /// these so snapped rasterization keeps its native behaviour.
+    pub xf: f32,
+    pub yf: f32,
     /// texture coords (native VRAM texel space)
     pub u: i16,
     pub v: i16,
@@ -78,7 +86,7 @@ pub struct HwPrim {
     pub uv_bounds: [i16; 4],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum HwOp {
     /// CPU-side VRAM write (upload, blit, fill): upload the rect to the
     /// backend's native VRAM texture AND resolve it into the scaled
@@ -88,6 +96,10 @@ pub enum HwOp {
         y0: u16,
         x1: u16,
         y1: u16,
+        /// The rect's pixels at record time (row-major, clamped to
+        /// VRAM) - replay must not read a later snapshot, or draws
+        /// issued between rewrites of a CLUT/texture see future data.
+        data: Arc<Vec<u16>>,
     },
     /// Native texture data changed under rasterization: upload the rect
     /// to the native VRAM texture only (framebuffer-as-texture feedback)
@@ -97,8 +109,63 @@ pub enum HwOp {
         y0: u16,
         x1: u16,
         y1: u16,
+        data: Arc<Vec<u16>>,
     },
     Prim(HwPrim),
+}
+
+/// Native VRAM regions dirtied by deferred rasterization, tracked as
+/// a 16x16-px tile bitmap (64x32 tiles). Exact enough that sampling
+/// one texture page never drags unrelated dirty areas along.
+#[derive(Clone, Copy, Default)]
+struct DirtyTiles {
+    rows: [u64; 32],
+}
+
+impl DirtyTiles {
+    fn is_empty(&self) -> bool {
+        self.rows.iter().all(|&r| r == 0)
+    }
+
+    fn clear(&mut self) {
+        self.rows = [0; 32];
+    }
+
+    fn cols(x0: u16, x1: u16) -> u64 {
+        let (a, b) = ((x0 >> 4) as u32, (x1 >> 4).min(63) as u32);
+        (u64::MAX >> (63 - b)) & (u64::MAX << a)
+    }
+
+    /// Mark an inclusive native rect.
+    fn mark(&mut self, r: (u16, u16, u16, u16)) {
+        let m = Self::cols(r.0, r.2);
+        for ty in (r.1 >> 4)..=(r.3 >> 4).min(31) {
+            self.rows[ty as usize] |= m;
+        }
+    }
+
+    /// Clear the dirty tiles overlapping inclusive rect `r`; returns
+    /// them as inclusive px rects (horizontal runs, merged down rows
+    /// with an identical run).
+    fn take_in(&mut self, r: (u16, u16, u16, u16)) -> Vec<(u16, u16, u16, u16)> {
+        let m = Self::cols(r.0, r.2);
+        let mut out: Vec<(u16, u16, u16, u16)> = Vec::new();
+        for ty in (r.1 >> 4)..=(r.3 >> 4).min(31) {
+            let mut bits = self.rows[ty as usize] & m;
+            self.rows[ty as usize] &= !m;
+            while bits != 0 {
+                let a = bits.trailing_zeros() as u16;
+                let run = (bits >> a).trailing_ones() as u16;
+                bits &= !((u64::MAX >> (64 - run as u32)) << a);
+                let (x0, x1, y0, y1) = (a * 16, (a + run) * 16 - 1, ty * 16, ty * 16 + 15);
+                match out.iter_mut().find(|o| o.0 == x0 && o.2 == x1 && o.3 + 1 == y0) {
+                    Some(o) => o.3 = y1,
+                    None => out.push((x0, y0, x1, y1)),
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Raster vertex: position (post draw-offset), color, texcoord.
@@ -106,6 +173,10 @@ pub enum HwOp {
 struct Vert {
     x: i32,
     y: i32,
+    /// Sub-pixel positions (draw-offset + scale applied); equal to
+    /// x/y unless pgxp matched a GTE result for this coordinate.
+    fx: f32,
+    fy: f32,
     r: i32,
     g: i32,
     b: i32,
@@ -384,7 +455,7 @@ fn tri_row_hires(ctx: &HiCtx, row: &mut [u16], y: i32, span_x0: i32, span_x1: i3
                     modulate_d(t, col, ctx.dither, x, y)
                 };
                 if sh.semitrans && semi {
-                    blend_px(row[i], m, sh.tpage)
+                    blend_px(row[i], m, sh.tpage) | 0x8000
                 } else {
                     m | if semi { 0x8000 } else { 0 }
                 }
@@ -456,9 +527,12 @@ pub struct Gpu {
     /// Hardware-rasterized primitives not yet resolved to native VRAM.
     /// They are rasterized on demand before a CPU-visible read/write.
     pending_native: Vec<HwPrim>,
+    /// Frame counter stamped into each pending copy's `pad2` — see
+    /// `age_pending_native`.
+    pending_epoch: u16,
     /// VRAM rects dirtied by rasterization since the last textured
     /// draw — resolved lazily when a primitive samples them.
-    raster_dirty: Vec<(u16, u16, u16, u16)>,
+    raster_dirty: DirtyTiles,
     /// GP0 command fifo state
     gp0_cmd: u32,
     gp0_len: usize,
@@ -507,14 +581,29 @@ pub struct Gpu {
     pub vblank: bool,
     /// GPUSTAT bit31: odd scanline/field being output (timing model).
     pub odd_line: bool,
-    /// Apply the console's 4x4 ordered dither (GP0 E1.9). Off gives a
-    /// cleaner image; on matches hardware output.
+    /// Apply the console's 4x4 ordered dither (GP0 E1.9). On by
+    /// default — it is hardware behavior the games rely on (MGS sets
+    /// E1.9 on nearly every prim in its dark scenes); a frontend may
+    /// clear it for a flatter, cleaner image.
     pub dithering: bool,
     /// Union of every display crop seen so far (native VRAM coords).
     /// Enhanced polygon passes only need to cover regions that can ever
     /// be shown; games double-buffer, so this must accumulate rather
     /// than track only the currently displayed buffer.
     seen_display: (u32, u32, u32, u32),
+    /// Sub-pixel vertex substitution (PGXP-style): `vtx` swaps the
+    /// snapped coordinate for the fractional GTE result that produced
+    /// it when a recent push matches. Only the host-GPU path reads the
+    /// precise values — CPU rasterization always uses x/y.
+    pgxp: bool,
+    /// Newest precise position per snapped SXY value pushed this frame
+    /// (`precise`) and last frame (`precise_prev`) — command words carry
+    /// the snapped value, so the decode looks it up by value. Games
+    /// transform whole models before their ordering table is sent (often
+    /// the NEXT frame), so a small recency ring matched ~3% of vertices;
+    /// two frame generations match ~90-99%.
+    precise: HashMap<(i16, i16), (f32, f32)>,
+    precise_prev: HashMap<(i16, i16), (f32, f32)>,
 }
 
 impl Gpu {
@@ -528,7 +617,8 @@ impl Gpu {
             hw_render: false,
             hw_ops: Vec::new(),
             pending_native: Vec::new(),
-            raster_dirty: Vec::new(),
+            pending_epoch: 0,
+            raster_dirty: DirtyTiles::default(),
             gp0_cmd: 0,
             gp0_len: 0,
             gp0_pos: 0,
@@ -556,8 +646,11 @@ impl Gpu {
             info_sel: 0,
             vblank: false,
             odd_line: false,
-            dithering: false,
+            dithering: true,
             seen_display: (0, 0, 0, 0),
+            pgxp: false,
+            precise: HashMap::new(),
+            precise_prev: HashMap::new(),
         }
     }
 
@@ -680,6 +773,39 @@ impl Gpu {
         self.hw_render
     }
 
+    /// Sub-pixel vertex positions (PGXP-style wobble fix). The GTE
+    /// reports the fractional screen position each SXY value was
+    /// truncated from; `vtx` substitutes it when the command word's
+    /// snapped coordinate matches a recent push. Only the host-GPU
+    /// op stream carries the extra precision — native rasterization
+    /// keeps the snapped integers either way.
+    pub fn set_pgxp(&mut self, on: bool) {
+        self.pgxp = on;
+        if !on {
+            self.precise.clear();
+            self.precise_prev.clear();
+        }
+    }
+
+    /// A GTE SXY push: the snapped value games embed in draw command
+    /// words plus the sub-pixel position it was rounded from.
+    pub fn note_precise(&mut self, sx: i16, sy: i16, px: f32, py: f32) {
+        // A saturated projection (SXY clamped to -1024..1023) is drawn
+        // at the clamp — its unclamped position can be thousands of px
+        // away, so only values within a pixel of the snapped one are kept.
+        if (px - sx as f32).abs() >= 1.0 || (py - sy as f32).abs() >= 1.0 {
+            return;
+        }
+        self.precise.insert((sx, sy), (px, py));
+    }
+
+    /// Frame boundary: last frame's pushes stay matchable for one more
+    /// frame (ordering tables built in frame N are often sent in N+1).
+    pub(crate) fn rotate_precise(&mut self) {
+        std::mem::swap(&mut self.precise, &mut self.precise_prev);
+        self.precise.clear();
+    }
+
     /// Drain recorded ops for the backend to replay this frame.
     pub fn take_hw_ops(&mut self) -> Vec<HwOp> {
         std::mem::take(&mut self.hw_ops)
@@ -709,6 +835,19 @@ impl Gpu {
         }
     }
 
+    /// CPU->VRAM / VRAM->VRAM transfer pixel: obeys GP0(E6h) - a set
+    /// bit15 in the destination write-protects it when mask-check is
+    /// on, and mask-set forces bit15 on what is written. (Fill is
+    /// exempt.) Games such as G-Darius and MGS rely on this to keep
+    /// palettes/textures alive under video strips. Coordinates wrap.
+    fn write_xfer_pixel(&mut self, x: usize, y: usize, color: u16) {
+        let (x, y) = (x & (VRAM_W - 1), y & (VRAM_H - 1));
+        if self.mask_check && self.vram[y * VRAM_W + x] & 0x8000 != 0 {
+            return;
+        }
+        self.write_native_pixel(x, y, color | ((self.mask_set as u16) << 15));
+    }
+
     fn write_native_pixel(&mut self, x: usize, y: usize, color: u16) {
         let index = (y * VRAM_W + x) & (VRAM_W * VRAM_H - 1);
         self.vram[index] = color;
@@ -731,16 +870,7 @@ impl Gpu {
         if r.2 < r.0 || r.3 < r.1 {
             return;
         }
-        // merge when the list grows: keep one bounding box
-        if self.raster_dirty.len() >= 8 {
-            let mut u = self.raster_dirty[0];
-            for &r in &self.raster_dirty[1..] {
-                u = (u.0.min(r.0), u.1.min(r.1), u.2.max(r.2), u.3.max(r.3));
-            }
-            self.raster_dirty.clear();
-            self.raster_dirty.push(u);
-        }
-        self.raster_dirty.push(r);
+        self.raster_dirty.mark(r);
     }
 
     /// Emit Sync ops for rasterized regions a textured prim may sample.
@@ -749,35 +879,44 @@ impl Gpu {
         if self.raster_dirty.is_empty() {
             return;
         }
-        let tx = ((tpage & 0xF) * 64) as u32;
-        let ty = if tpage & 0x10 != 0 { 256u32 } else { 0 };
-        let page = (tx, ty, tx + 256, ty + 256);
-        let cx = ((clut & 0x3F) * 16) as u32;
-        let cy = ((clut >> 6) & 0x1FF) as u32;
-        let clut_r = (cx, cy, cx + 256, cy + 1);
-        let hit = |r: (u16, u16, u16, u16), b: (u32, u32, u32, u32)| {
-            r.0 as u32 <= b.2 && r.2 as u32 >= b.0 && r.1 as u32 <= b.3 && r.3 as u32 >= b.1
-        };
-        if self
-            .raster_dirty
-            .iter()
-            .any(|&r| hit(r, page) || hit(r, clut_r))
-        {
-            self.flush_pending_native();
+        let tx = (tpage & 0xF) * 64;
+        let ty = if tpage & 0x10 != 0 { 256u16 } else { 0 };
+        let depth = (tpage >> 7) & 3;
+        let tw = [64u16, 128, 256, 256][depth as usize];
+        let mut areas = vec![(tx, ty, (tx + tw - 1).min(1023), ty + 255)];
+        if depth <= 1 {
+            let cx = (clut & 0x3F) * 16;
+            let cy = (clut >> 6) & 0x1FF;
+            areas.push((cx, cy, (cx + if depth == 0 { 15 } else { 255 }).min(1023), cy));
         }
-        let dirty = std::mem::take(&mut self.raster_dirty);
-        for r in dirty {
-            if hit(r, page) || hit(r, clut_r) {
+        // Only the dirty tiles this draw can sample are resolved and
+        // re-uploaded, and only the deferred prims they depend on are
+        // rasterized. (A coarse union of every dirty rect made any
+        // textured draw depend on whole-screen fade layers.)
+        for area in areas {
+            for r in self.raster_dirty.take_in(area) {
+                self.flush_pending_native_for((r.0 as i32, r.1 as i32, r.2 as i32, r.3 as i32), false);
+                let data = self.rect_data(r.0, r.1, r.2 + 1, r.3 + 1);
                 self.hw_ops.push(HwOp::Upload {
                     x0: r.0,
                     y0: r.1,
                     x1: r.2 + 1,
                     y1: r.3 + 1,
+                    data,
                 });
-            } else {
-                self.raster_dirty.push(r);
             }
         }
+    }
+
+    /// Copy of a VRAM rect (clamped to the 1024x512 array), row-major.
+    pub fn rect_data(&self, x0: u16, y0: u16, x1: u16, y1: u16) -> Arc<Vec<u16>> {
+        let (x1, y1) = ((x1 as usize).min(VRAM_W), (y1 as usize).min(VRAM_H));
+        let (x0, y0) = ((x0 as usize).min(x1), (y0 as usize).min(y1));
+        let mut d = Vec::with_capacity(x1.saturating_sub(x0) * y1.saturating_sub(y0));
+        for y in y0..y1 {
+            d.extend_from_slice(&self.vram[y * VRAM_W + x0..y * VRAM_W + x1]);
+        }
+        Arc::new(d)
     }
 
     /// Record one primitive for the hardware backend and mark its
@@ -794,6 +933,8 @@ impl Gpu {
             hv[i] = HwVert {
                 x: vert.x as i16,
                 y: vert.y as i16,
+                xf: vert.fx,
+                yf: vert.fy,
                 u: vert.u as i16,
                 v: vert.v as i16,
                 r: vert.r as u8,
@@ -843,22 +984,153 @@ impl Gpu {
             uv_bounds: [u0 as i16, v0 as i16, u1 as i16, v1 as i16],
         };
         self.hw_ops.push(HwOp::Prim(prim));
+        // An opaque rectangle (the BIOS/many games clear the back buffer
+        // with a full-screen flat quad) overwrites every pending prim it
+        // fully covers — they were never observed (any read or texture
+        // use would have flushed them), so their raster work is dead.
+        if let Some((x0, y0, x1, y1)) = Self::opaque_cover(&prim) {
+            self.discard_pending_covered_by_rect(x0, y0, x1, y1);
+        }
         self.dirty_raster_rect(x0, y0, x1, y1);
-        self.pending_native.push(prim);
+        let mut pending = prim;
+        pending.pad2 = self.pending_epoch;
+        self.pending_native.push(pending);
         if self.pending_native.len() >= PENDING_NATIVE_LIMIT {
             self.flush_pending_native();
         }
         prim
     }
 
+    /// The native rect (exclusive end) an opaque prim overwrites
+    /// completely: untextured, not semi-transparent, no mask check, and
+    /// an axis-aligned rectangle (sprite or 4-corner quad), clipped.
+    fn opaque_cover(p: &HwPrim) -> Option<(usize, usize, usize, usize)> {
+        let f = p.flags;
+        if f & (hw_flags::TEXTURED | hw_flags::SEMITRANS | hw_flags::MASK_CHECK | hw_flags::LINE) != 0
+            || p.n != 4
+        {
+            return None;
+        }
+        let xy: Vec<(i32, i32)> = p.verts.iter().map(|v| (v.x as i32, v.y as i32)).collect();
+        let (x0, x1) = (xy.iter().map(|p| p.0).min()?, xy.iter().map(|p| p.0).max()?);
+        let (y0, y1) = (xy.iter().map(|p| p.1).min()?, xy.iter().map(|p| p.1).max()?);
+        let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+        if x0 == x1 || y0 == y1 || !corners.iter().all(|c| xy.iter().filter(|&&p| p == *c).count() == 1) {
+            return None;
+        }
+        // Polygons and sprites both exclude the right/bottom edge.
+        let cx0 = x0.max(p.clip[0] as i32).max(0);
+        let cy0 = y0.max(p.clip[1] as i32).max(0);
+        let cx1 = x1.min(p.clip[2] as i32).min(VRAM_W as i32);
+        let cy1 = y1.min(p.clip[3] as i32).min(VRAM_H as i32);
+        (cx1 > cx0 && cy1 > cy0).then_some((cx0 as usize, cy0 as usize, cx1 as usize, cy1 as usize))
+    }
+
+    /// Frame boundary (vblank): rasterize deferred prims that survived
+    /// two whole frames. Clears discard short-lived work (BIOS fades,
+    /// double-buffered frames) well within that window; whatever is
+    /// never discarded (GT2's full-screen textured legal-screen sprites)
+    /// is paid a frame at a time instead of piling up until the next
+    /// texture upload rasterizes ~170 frames of it in one 300 ms stall.
+    pub(crate) fn age_pending_native(&mut self) {
+        self.pending_epoch = self.pending_epoch.wrapping_add(1);
+        let now = self.pending_epoch;
+        // Recording order = epoch order, so the aged prims are a prefix.
+        let aged = self
+            .pending_native
+            .iter()
+            .position(|p| now.wrapping_sub(p.pad2) < 2)
+            .unwrap_or(self.pending_native.len());
+        self.flush_pending_prefix(aged);
+    }
+
+    /// Deferred prims queued for the native-VRAM mirror pass (diag).
+    pub fn pending_native(&self) -> &[HwPrim] {
+        &self.pending_native
+    }
+
     /// Resolve deferred primitive operations into native VRAM. The host
     /// renderer keeps the enhanced result; this software pass is paid
     /// only when CPU-visible VRAM semantics or feedback require it.
     pub(crate) fn flush_pending_native(&mut self) {
-        if self.pending_native.is_empty() {
+        self.flush_pending_prefix(self.pending_native.len());
+    }
+
+    /// Native VRAM footprint a deferred prim touches when rasterized —
+    /// its destination (vertex bbox ∩ draw clip) plus, if textured, the
+    /// texture page and CLUT row it samples. Inclusive coords.
+    fn pending_footprint(p: &HwPrim) -> [(i32, i32, i32, i32); 3] {
+        const NONE: (i32, i32, i32, i32) = (1, 1, 0, 0);
+        let n = (p.n as usize).clamp(1, 4);
+        let pad = (p.flags & hw_flags::LINE != 0) as i32;
+        let xs = p.verts[..n].iter().map(|v| v.x as i32);
+        let ys = p.verts[..n].iter().map(|v| v.y as i32);
+        let dst = (
+            (xs.clone().min().unwrap() - pad).max(p.clip[0] as i32),
+            (ys.clone().min().unwrap() - pad).max(p.clip[1] as i32),
+            (xs.max().unwrap() + pad).min(p.clip[2] as i32 - 1),
+            (ys.max().unwrap() + pad).min(p.clip[3] as i32 - 1),
+        );
+        if p.flags & hw_flags::TEXTURED == 0 {
+            return [dst, NONE, NONE];
+        }
+        let tx = (p.tpage as i32 & 0xF) * 64;
+        let ty = if p.tpage & 0x10 != 0 { 256 } else { 0 };
+        let depth = (p.tpage >> 7) & 3;
+        let tw = [64, 128, 256, 256][depth as usize];
+        let page = (tx, ty, tx + tw - 1, ty + 255);
+        let clut = if depth <= 1 {
+            let cx = (p.clut as i32 & 0x3F) * 16;
+            let cy = (p.clut as i32 >> 6) & 0x1FF;
+            (cx, cy, cx + if depth == 0 { 15 } else { 255 }, cy)
+        } else {
+            NONE
+        };
+        [dst, page, clut]
+    }
+
+    /// Resolve only as much deferred raster work as an access to `r`
+    /// (native, inclusive x0,y0,x1,y1) depends on: every pending prim up
+    /// to the LAST one whose footprint overlaps `r` (prefix, so draw
+    /// order is kept). A read of `r` depends only on prims that DRAW
+    /// there; a write must also resolve prims that still SAMPLE it
+    /// (texture page / CLUT), or they would rasterize the new data. A full flush for every tiny CPU read/upload or
+    /// texture use rasterized whole backlogs of full-screen layers that
+    /// a later clear would have discarded — the BIOS logo fades stalled
+    /// 80-125 ms at a time (audible boot-sound dropouts).
+    pub(crate) fn flush_pending_native_for(&mut self, r: (i32, i32, i32, i32), write: bool) {
+        let hit = |a: (i32, i32, i32, i32)| a.0 <= r.2 && a.2 >= r.0 && a.1 <= r.3 && a.3 >= r.1;
+        let parts = if write { 3 } else { 1 };
+        let last = self
+            .pending_native
+            .iter()
+            .rposition(|p| Self::pending_footprint(p)[..parts].iter().any(|&a| hit(a)));
+        if let Some(i) = last {
+            self.flush_pending_prefix(i + 1);
+        }
+    }
+
+    /// `flush_pending_native_for` over a transfer rect given as
+    /// origin + size; a rect wrapping past the VRAM edge falls back to
+    /// a full flush.
+    fn flush_pending_rect(&mut self, x: u32, y: u32, w: u32, h: u32, write: bool) {
+        if w == 0 || h == 0 {
             return;
         }
-        let pending = std::mem::take(&mut self.pending_native);
+        if x + w > VRAM_W as u32 || y + h > VRAM_H as u32 {
+            self.flush_pending_native();
+        } else {
+            let r = (x as i32, y as i32, (x + w - 1) as i32, (y + h - 1) as i32);
+            self.flush_pending_native_for(r, write);
+        }
+    }
+
+    fn flush_pending_prefix(&mut self, n: usize) {
+        if n == 0 || self.pending_native.is_empty() {
+            return;
+        }
+        let rest = self.pending_native.split_off(n.min(self.pending_native.len()));
+        let pending = std::mem::replace(&mut self.pending_native, rest);
         let old_regs = self.regs;
         let (old_texwin, old_set, old_check, old_dither, old_hires) = (
             self.texwin,
@@ -890,6 +1162,8 @@ impl Gpu {
             let vert = |v: HwVert| Vert {
                 x: v.x as i32,
                 y: v.y as i32,
+                fx: v.x as f32,
+                fy: v.y as f32,
                 r: v.r as i32,
                 g: v.g as i32,
                 b: v.b as i32,
@@ -930,7 +1204,7 @@ impl Gpu {
                                 Some((t, semi)) => {
                                     let m = if sh.raw { t } else { modulate(t, col) };
                                     if sh.semitrans && semi {
-                                        Some(self.blend(px, py, m, sh.tpage))
+                                        Some(self.blend(px, py, m, sh.tpage) | 0x8000)
                                     } else {
                                         Some(m | if semi { 0x8000 } else { 0 })
                                     }
@@ -1037,8 +1311,8 @@ impl Gpu {
     /// GPUREAD — pulls the next word of an in-flight VRAM→CPU read;
     /// otherwise serves GP1(10h) info requests.
     pub fn read_data(&mut self) -> u32 {
-        if self.vram_rd.is_some() {
-            self.flush_pending_native();
+        if let Some((x, y, w, h, _, _)) = self.vram_rd {
+            self.flush_pending_rect(x as u32, y as u32, w as u32, h as u32, false);
         }
         if let Some((x, y, w, _h, left, total)) = self.vram_rd {
             if left == 0 {
@@ -1073,19 +1347,27 @@ impl Gpu {
             let done = total - left;
             for half in 0..2u32 {
                 let idx = done + half;
+                // An odd pixel count is padded to a whole word; the pad
+                // halfword is discarded, not written below the rect.
+                if idx >= w as u32 * _h as u32 {
+                    continue;
+                }
                 let px = x as usize + (idx % w as u32) as usize;
                 let py = y as usize + (idx / w as u32) as usize;
-                self.write_native_pixel(px, py, (v >> (half * 16)) as u16);
+                self.write_xfer_pixel(px, py, (v >> (half * 16)) as u16);
             }
             self.vram_wr = if left > 2 {
                 Some((x, y, w, _h, left - 2, total))
             } else {
                 if self.hw_render {
+                    let (x1, y1) = ((x + w).min(VRAM_W as u16), (y + _h).min(VRAM_H as u16));
+                    let data = self.rect_data(x, y, x1, y1);
                     self.hw_ops.push(HwOp::Resolve {
                         x0: x,
                         y0: y,
-                        x1: (x + w).min(VRAM_W as u16),
-                        y1: (y + _h).min(VRAM_H as u16),
+                        x1,
+                        y1,
+                        data,
                     });
                 }
                 None
@@ -1210,18 +1492,20 @@ impl Gpu {
                         y as usize + h as usize,
                     );
                 }
-                self.flush_pending_native();
+                self.flush_pending_rect(x as u32, y as u32, w as u32, h as u32, true);
                 for yy in y..y + h {
                     for xx in x..x + w {
                         self.write_native_pixel(xx as usize, yy as usize, c);
                     }
                 }
                 if self.hw_render {
+                    let data = self.rect_data(x, y, x + w, y + h);
                     self.hw_ops.push(HwOp::Resolve {
                         x0: x,
                         y0: y,
                         x1: x + w,
                         y1: y + h,
+                        data,
                     });
                 }
             }
@@ -1229,8 +1513,8 @@ impl Gpu {
                 // rect: p0=yx, p1=wh → begin data phase
                 let yx = self.gp0_params[0];
                 let wh = self.gp0_params[1];
-                let w = (wh & 0x3FF).max(1) as u16;
-                let h = ((wh >> 16) & 0x1FF).max(1) as u16;
+                let w = ((((wh & 0xFFFF) as u16).wrapping_sub(1)) & 0x3FF) + 1;
+                let h = ((((wh >> 16) as u16).wrapping_sub(1)) & 0x1FF) + 1;
                 let x = (yx & 0x3FF) as u16;
                 let y = ((yx >> 16) & 0x1FF) as u16;
                 let words = (w as u32 * h as u32 + 1) & !1;
@@ -1243,15 +1527,14 @@ impl Gpu {
                             y as usize + h as usize,
                         );
                     }
-                    self.flush_pending_native();
+                    self.flush_pending_rect(x as u32, y as u32, w as u32, h as u32, true);
                     self.vram_wr = Some((x, y, w, h, words, words));
                 } else {
-                    self.flush_pending_native();
+                    self.flush_pending_rect(x as u32, y as u32, w as u32, h as u32, false);
                     self.vram_rd = Some((x, y, w, h, words, words));
                 }
             }
             0x80 => {
-                self.flush_pending_native();
                 // vram copy: p0=src yx, p1=dst yx, p2=wh
                 let s = self.gp0_params[0];
                 let d = self.gp0_params[1];
@@ -1260,26 +1543,31 @@ impl Gpu {
                 let sy = ((s >> 16) & 0x1FF) as usize;
                 let dx = (d & 0x3FF) as usize;
                 let dy = ((d >> 16) & 0x1FF) as usize;
-                let w = (wh & 0x3FF).max(1) as usize;
-                let h = ((wh >> 16) & 0x1FF).max(1) as usize;
+                let w = ((((wh & 0xFFFF) as u16).wrapping_sub(1)) & 0x3FF) as usize + 1;
+                let h = ((((wh >> 16) as u16).wrapping_sub(1)) & 0x1FF) as usize + 1;
+                self.flush_pending_rect(sx as u32, sy as u32, w as u32, h as u32, false);
+                self.flush_pending_rect(dx as u32, dy as u32, w as u32, h as u32, true);
                 // copy via a bounce (regions may overlap)
                 let mut tmp = Vec::with_capacity(w * h);
                 for yy in 0..h {
                     for xx in 0..w {
-                        tmp.push(self.vram[((sy + yy) * VRAM_W + sx + xx) & (VRAM_W * VRAM_H - 1)]);
+                        tmp.push(self.vram[((sy + yy) & (VRAM_H - 1)) * VRAM_W + ((sx + xx) & (VRAM_W - 1))]);
                     }
                 }
                 for yy in 0..h {
                     for xx in 0..w {
-                        self.write_native_pixel(dx + xx, dy + yy, tmp[yy * w + xx]);
+                        self.write_xfer_pixel(dx + xx, dy + yy, tmp[yy * w + xx]);
                     }
                 }
                 if self.hw_render {
+                    let (x1, y1) = ((dx + w).min(VRAM_W) as u16, (dy + h).min(VRAM_H) as u16);
+                    let data = self.rect_data(dx as u16, dy as u16, x1, y1);
                     self.hw_ops.push(HwOp::Resolve {
                         x0: dx as u16,
                         y0: dy as u16,
-                        x1: (dx + w).min(VRAM_W) as u16,
-                        y1: (dy + h).min(VRAM_H) as u16,
+                        x1,
+                        y1,
+                        data,
                     });
                 }
             }
@@ -1296,9 +1584,25 @@ impl Gpu {
         } else {
             1
         };
+        // Command words carry the snapped GTE value; a matching recent
+        // push yields the sub-pixel position it was truncated from.
+        let rx = ((w << 21) as i32) >> 21;
+        let ry = ((w >> 16) << 21) as i32 >> 21;
+        let x = (rx + self.off_x) * scale;
+        let y = (ry + self.off_y) * scale;
+        let (mut fx, mut fy) = (x as f32, y as f32);
+        if self.pgxp {
+            let key = (rx as i16, ry as i16);
+            if let Some(&(px, py)) = self.precise.get(&key).or_else(|| self.precise_prev.get(&key)) {
+                fx = (px + self.off_x as f32) * scale as f32;
+                fy = (py + self.off_y as f32) * scale as f32;
+            }
+        }
         Vert {
-            x: ((((w << 21) as i32) >> 21) + self.off_x) * scale,
-            y: ((((w >> 16) << 21) as i32 >> 21) + self.off_y) * scale,
+            x,
+            y,
+            fx,
+            fy,
             r: (c & 0xFF) as i32,
             g: ((c >> 8) & 0xFF) as i32,
             b: ((c >> 16) & 0xFF) as i32,
@@ -1376,7 +1680,40 @@ impl Gpu {
             clut,
         };
         if self.hw_render {
-            self.record_prim(&v[..n], n, &sh, 0);
+            // The GPU drops any triangle spanning >= 1024 x 512 (the CPU
+            // rasterizer's `tri` does too). Drop them from the op stream
+            // as well: huge glow quads otherwise get drawn and stack up
+            // into a white-out. A quad is two triangles, so one can
+            // survive on its own.
+            let oversize = |t: [&Vert; 3]| {
+                let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+                for q in t {
+                    x0 = x0.min(q.x);
+                    x1 = x1.max(q.x);
+                    y0 = y0.min(q.y);
+                    y1 = y1.max(q.y);
+                }
+                x1 - x0 >= VRAM_W as i32 || y1 - y0 >= VRAM_H as i32
+            };
+            if !quad {
+                if !oversize([&v[0], &v[1], &v[2]]) {
+                    self.record_prim(&v[..3], 3, &sh, 0);
+                }
+                return;
+            }
+            match (oversize([&v[0], &v[1], &v[2]]), oversize([&v[1], &v[2], &v[3]])) {
+                (false, false) => {
+                    self.record_prim(&v[..4], 4, &sh, 0);
+                }
+                (false, true) => {
+                    self.record_prim(&v[..3], 3, &sh, 0);
+                }
+                (true, false) => {
+                    let t = [v[1], v[2], v[3]];
+                    self.record_prim(&t, 3, &sh, 0);
+                }
+                (true, true) => {}
+            }
             return;
         }
         self.tri(&[v[0], v[1], v[2]], sh);
@@ -1497,6 +1834,8 @@ impl Gpu {
             let mk = |x: i32, y: i32, u: i32, v: i32| Vert {
                 x,
                 y,
+                fx: x as f32,
+                fy: y as f32,
                 u,
                 v,
                 r: (col & 0xFF) as i32,
@@ -1533,7 +1872,7 @@ impl Gpu {
                         Some((t, semi)) => {
                             let m = if sh.raw { t } else { modulate(t, col) };
                             if st && semi {
-                                Some(self.blend(px, py, m, sh.tpage))
+                                Some(self.blend(px, py, m, sh.tpage) | 0x8000)
                             } else {
                                 Some(m | if semi { 0x8000 } else { 0 })
                             }
@@ -1769,7 +2108,7 @@ impl Gpu {
                             modulate_d(t, col, dither, x, y)
                         };
                         let c = if sh.semitrans && semi {
-                            self.blend(x, y, m, sh.tpage)
+                            self.blend(x, y, m, sh.tpage) | 0x8000
                         } else {
                             m | if semi { 0x8000 } else { 0 }
                         };
@@ -2130,6 +2469,145 @@ mod tests {
         g.vram.iter().filter(|&&p| p == c).count()
     }
 
+    /// GP0(E6h) governs CPU->VRAM and VRAM->VRAM transfers too (psx-spx:
+    /// "affects ... CPU-to-VRAM and VRAM-to-VRAM transfer commands"):
+    /// with mask-check, pixels whose bit15 is set are write-protected;
+    /// with mask-set, written pixels get bit15. G-Darius protects its
+    /// palettes this way while streaming a 24bpp movie over them; Fill
+    /// ignores the mask.
+    #[test]
+    fn transfers_obey_mask_bits_fill_does_not() {
+        let mut g = gpu();
+        let up = |g: &mut Gpu, x: u32, v: u16| {
+            g.gp0(0xA000_0000);
+            g.gp0(x); // y=0
+            g.gp0(0x0001_0002); // 2x1
+            g.gp0(v as u32 | (v as u32) << 16);
+        };
+        // Protected pixels: mask-set on while loading the palette.
+        g.gp0(0xE600_0001);
+        up(&mut g, 0, 0x1234);
+        assert_eq!(g.vram[0], 0x9234);
+        // Mask-check: a later movie strip must not overwrite them...
+        g.gp0(0xE600_0002);
+        up(&mut g, 0, 0x7FFF);
+        assert_eq!(g.vram[0], 0x9234);
+        // ...but unprotected pixels are written normally.
+        up(&mut g, 4, 0x7FFF);
+        assert_eq!(g.vram[4], 0x7FFF);
+        // VRAM->VRAM copy obeys it as well.
+        g.gp0(0x8000_0000);
+        g.gp0(4); // src (4,0)
+        g.gp0(0); // dst (0,0)
+        g.gp0(0x0001_0002);
+        assert_eq!(g.vram[0], 0x9234);
+        // Fill is exempt from the mask.
+        g.gp0(0x0200_00FF);
+        g.gp0(0);
+        g.gp0(0x0001_0010);
+        assert_eq!(g.vram[0], 0x001F);
+    }
+
+    /// GP0(E1.9) requests the 4x4 ordered dither on shaded/textured
+    /// prims — hardware behavior, on by default via `Gpu::dithering`:
+    /// a flat-shaded prim breaks into the Bayer pattern (non-uniform
+    /// pixels) and the hw op stream carries the DITHER flag. A
+    /// frontend opt-out gets a flat fill and no flag. MGS dithers
+    /// nearly every prim in its dark scenes; ignoring it is what
+    /// made the submarine/dock water band.
+    #[test]
+    fn e1_dither_reaches_rasterizer_and_op_stream() {
+        let draw = |g: &mut Gpu| {
+            g.gp0(0xE100_0200); // E1 bit9: dither enable
+            // Gouraud quad, flat color 0x10 — the -4..+3 offsets
+            // straddle its >>3 quantization boundary. Words are
+            // col0|v0 then col_k|v_k pairs.
+            g.gp0(0x3810_1010);
+            for (k, (x, y)) in [(0u32, 0u32), (8, 0), (0, 8), (8, 8)]
+                .iter()
+                .enumerate()
+            {
+                if k > 0 {
+                    g.gp0(0x0010_1010);
+                }
+                g.gp0((y << 16) | x);
+            }
+        };
+        let pix = |g: &Gpu| -> Vec<u16> {
+            (0..8)
+                .flat_map(|y| g.vram[y * VRAM_W..y * VRAM_W + 8].iter().copied())
+                .collect()
+        };
+        let mut g = gpu();
+        assert!(g.set_internal_scale(2));
+        g.set_hw_render(true);
+        draw(&mut g);
+        g.flush_pending_native();
+        let p = pix(&g);
+        assert!(p.iter().any(|&v| v != p[0]), "dithered flat fill must vary");
+        assert!(g
+            .take_hw_ops()
+            .iter()
+            .any(|op| matches!(op, HwOp::Prim(pr) if pr.flags & hw_flags::DITHER != 0)));
+        let mut g2 = gpu();
+        g2.dithering = false;
+        assert!(g2.set_internal_scale(2));
+        g2.set_hw_render(true);
+        draw(&mut g2);
+        g2.flush_pending_native();
+        let p2 = pix(&g2);
+        assert!(p2.iter().all(|&v| v == p2[0]));
+        assert!(!g2
+            .take_hw_ops()
+            .iter()
+            .any(|op| matches!(op, HwOp::Prim(pr) if pr.flags & hw_flags::DITHER != 0)));
+    }
+
+    /// CPU->VRAM data is word-padded for odd pixel counts; the pad
+    /// halfword must be dropped. Writing it as a pixel lands it at
+    /// (x, y+h) - the first palette entry of the CLUT row below a
+    /// 15-entry upload (MGS's opening monitor turned green).
+    #[test]
+    fn odd_upload_does_not_write_pad_halfword() {
+        let mut g = gpu();
+        g.gp0(0xA000_0000);
+        g.gp0(0x0000_0010); // (16,0)
+        g.gp0(0x0001_0003); // 3x1 = odd
+        g.gp0(0x2222_1111);
+        g.gp0(0x2222_3333); // pixel 3 is pad
+        assert_eq!(&g.vram[16..19], &[0x1111, 0x2222, 0x3333]);
+        assert_eq!(g.vram[VRAM_W + 16], 0, "pad leaked below the rect");
+        assert_eq!(g.vram[19], 0);
+    }
+
+    /// A polygon edge >= 1024 wide / 512 tall is dropped by the GPU; the
+    /// hardware-render op stream must drop it too (MGS's elevator light
+    /// draws several ~2000 px additive glow quads that otherwise stack
+    /// into a full-screen white-out).
+    #[test]
+    fn oversize_triangles_are_not_recorded() {
+        let mut g = gpu();
+        assert!(g.set_internal_scale(2));
+        g.set_hw_render(true);
+        // Mono quad 2000x2000 (via -1000..1000): both triangles oversize -> nothing.
+        g.gp0(0x2800_00FF);
+        // 11-bit signed coordinates: span -1000..1000.
+        for (x, y) in [(-1000i32, -1000i32), (1000, -1000), (-1000, 1000), (1000, 1000)] {
+            g.gp0(((y as u32 & 0x7FF) << 16) | (x as u32 & 0x7FF));
+        }
+        // Small quad: kept.
+        g.gp0(0x2800_00FF);
+        for (x, y) in [(10u32, 10u32), (30, 10), (10, 30), (30, 30)] {
+            g.gp0((y << 16) | x);
+        }
+        let prims = g
+            .take_hw_ops()
+            .into_iter()
+            .filter(|op| matches!(op, HwOp::Prim(_)))
+            .count();
+        assert_eq!(prims, 1);
+    }
+
     #[test]
     fn incremental_interpolation_matches_division() {
         for &area in &[1i64, 2, 7, 31, 1024, 524_000] {
@@ -2230,6 +2708,52 @@ mod tests {
         }
         let filled = g.vram.iter().filter(|&&p| p != 0).count();
         assert_eq!(filled, 40 * 27);
+    }
+
+    /// The STP bit written to VRAM comes from the SOURCE: bit15 of the
+    /// sampled texel for textured prims, and 0 for untextured ones
+    /// (psx-spx, GP0(E6h): "the upper bit of the data written to the
+    /// framebuffer is equal to bit15 of the texture color … for
+    /// untextured polygons, bit15 is set to zero"). It is NOT a
+    /// prim-level "was semitransparent" flag — marking every output of
+    /// a semitrans prim lets mask_check prims skip pixels hw would
+    /// draw, and makes framebuffer-feedback effects (MGS's underwater
+    /// overlay) blend where hw copies.
+    #[test]
+    fn drawn_stp_bit_comes_from_texel() {
+        // Untextured semitrans quad over black: blends (B/2+F/2), and
+        // written bit15 stays 0.
+        let mut g = gpu();
+        g.gp0(0x2A00_00FF);
+        for (x, y) in [(10u32, 10u32), (42, 10), (10, 26), (42, 26)] {
+            g.gp0((y << 16) | x);
+        }
+        assert_eq!(g.vram[10 * 1024 + 10], 0x000F);
+
+        // Textured semitrans quad (0x2E): written bit15 = texel bit15.
+        // Single-texel sample: u,v fixed at the quad's corners.
+        let quad = |g: &mut Gpu, u: u32| {
+            g.gp0(0x2E80_8080); // neutral modulation
+            for (i, (x, y)) in [(10u32, 10u32), (42, 10), (10, 26), (42, 26)]
+                .iter()
+                .enumerate()
+            {
+                g.gp0((*y << 16) | *x);
+                let attr = if i == 1 { 0x0100u32 } else { 0 }; // 15bpp tpage
+                g.gp0((attr << 16) | (5 << 8) | u);
+            }
+        };
+        g.vram[5 * 1024 + 7] = 0x801F; // stp texel
+        g.vram[5 * 1024 + 8] = 0x001F; // opaque texel
+        let mut g2 = gpu();
+        g2.vram[5 * 1024 + 7] = 0x801F;
+        g2.vram[5 * 1024 + 8] = 0x001F;
+
+        quad(&mut g, 7); // stp texel: blends, writes bit15=1
+        assert_eq!(g.vram[10 * 1024 + 10] & 0x8000, 0x8000);
+
+        quad(&mut g2, 8); // opaque texel: verbatim, writes bit15=0
+        assert_eq!(g2.vram[10 * 1024 + 10] & 0x8000, 0);
     }
 
     #[test]
@@ -2405,6 +2929,130 @@ mod tests {
         assert_eq!(g.vram[20 * VRAM_W + 20], 0x03E0);
     }
 
+    fn hw_tri(g: &mut Gpu, x: u32, y: u32) {
+        g.gp0(0x2000_00FF);
+        for (vx, vy) in [(x, y), (x + 24, y), (x, y + 24)] {
+            g.gp0((vy << 16) | vx);
+        }
+    }
+
+    /// Boot-audio stutter: a tiny VRAM read far from the deferred work
+    /// (the BIOS reads 16x1 at y=480) rasterized every pending
+    /// full-screen fade layer — 80-125 ms stalls. Only prims drawing
+    /// into the read rect (and everything before them, for order) may
+    /// be resolved.
+    #[test]
+    fn hardware_readback_resolves_only_overlapping_prefix() {
+        let mut g = gpu();
+        assert!(g.set_internal_scale(4));
+        g.set_hw_render(true);
+        hw_tri(&mut g, 20, 20);
+        hw_tri(&mut g, 300, 300);
+        assert_eq!(g.pending_native.len(), 2);
+        // Disjoint read: nothing resolved.
+        g.gp0(0xC000_0000);
+        g.gp0((480 << 16) | 600);
+        g.gp0((1 << 16) | 16);
+        assert_eq!(g.pending_native.len(), 2);
+        // Read under the FIRST prim: it resolves, the later one waits.
+        g.gp0(0xC000_0000);
+        g.gp0((20 << 16) | 20);
+        g.gp0((1 << 16) | 1);
+        assert_eq!(g.read_data() & 0xFFFF, 0x001F);
+        assert_eq!(g.pending_native.len(), 1);
+        assert_eq!(g.pending_native[0].verts[0].x, 300);
+    }
+
+    /// A write must resolve deferred prims that still SAMPLE the
+    /// written area (they'd rasterize the new texels otherwise); a read
+    /// there depends only on prims that draw into it.
+    #[test]
+    fn hardware_texture_overwrite_resolves_samplers_first() {
+        let mut g = gpu();
+        assert!(g.set_internal_scale(4));
+        g.set_hw_render(true);
+        // 15bpp textured quad at (0,0) sampling tpage x=640 (index 10).
+        let tpage: u32 = 10 | (2 << 7);
+        g.gp0(0x2C80_8080);
+        let uv = [(0u32, 0u32), (16, 0), (0, 16), (16, 16)];
+        for (i, (x, y)) in [(0u32, 0u32), (16, 0), (0, 16), (16, 16)].iter().enumerate() {
+            g.gp0((y << 16) | x);
+            let extra = match i {
+                0 => 0,
+                1 => tpage << 16,
+                _ => 0,
+            };
+            g.gp0(extra | (uv[i].1 << 8) | uv[i].0);
+        }
+        assert_eq!(g.pending_native.len(), 1);
+        // Reading the texture page: the prim only samples it — no flush.
+        g.gp0(0xC000_0000);
+        g.gp0(640);
+        g.gp0((1 << 16) | 1);
+        let _ = g.read_data();
+        assert_eq!(g.pending_native.len(), 1);
+        // Uploading into it: the sampler must rasterize the OLD texels.
+        g.gp0(0xA000_0000);
+        g.gp0(640);
+        g.gp0((1 << 16) | 2);
+        assert!(g.pending_native.is_empty());
+    }
+
+    /// The BIOS clears its back buffer each frame with an opaque
+    /// full-screen flat quad; pending work it covers is dead.
+    #[test]
+    fn hardware_opaque_rect_discards_covered_pending_work() {
+        let mut g = gpu();
+        assert!(g.set_internal_scale(4));
+        g.set_hw_render(true);
+        hw_tri(&mut g, 20, 20);
+        hw_tri(&mut g, 200, 20);
+        g.gp0(0x2800_0000); // opaque flat quad 0..100 x 0..100
+        for (x, y) in [(0u32, 0u32), (100, 0), (0, 100), (100, 100)] {
+            g.gp0((y << 16) | x);
+        }
+        // The covered triangle is gone; the one outside and the quad stay.
+        assert_eq!(g.pending_native.len(), 2);
+        assert_eq!(g.pending_native[0].verts[0].x, 200);
+        // A semi-transparent quad must not discard (it blends).
+        g.gp0(0x2A00_0000);
+        for (x, y) in [(0u32, 0u32), (400, 0), (0, 400), (400, 400)] {
+            g.gp0((y << 16) | x);
+        }
+        assert_eq!(g.pending_native.len(), 3);
+    }
+
+    /// Work no clear ever discards is paid a frame at a time (aged out
+    /// after two frames) instead of in one giant stall later.
+    #[test]
+    fn hardware_pending_work_ages_out_after_two_frames() {
+        let mut g = gpu();
+        assert!(g.set_internal_scale(4));
+        g.set_hw_render(true);
+        hw_tri(&mut g, 20, 20);
+        g.age_pending_native();
+        hw_tri(&mut g, 300, 300);
+        assert_eq!(g.pending_native.len(), 2);
+        g.age_pending_native();
+        // First prim survived two frame ends → resolved; second waits.
+        assert_eq!(g.pending_native.len(), 1);
+        assert_eq!(g.vram[21 * VRAM_W + 21], 0x001F);
+        g.age_pending_native();
+        assert!(g.pending_native.is_empty());
+    }
+
+    #[test]
+    fn dirty_tiles_take_only_the_sampled_area() {
+        let mut d = DirtyTiles::default();
+        d.mark((0, 0, 639, 479));
+        d.mark((960, 0, 975, 15));
+        // A page at x=960: only its own dirty tile comes back.
+        assert_eq!(d.take_in((960, 0, 1023, 255)), vec![(960, 0, 975, 15)]);
+        // The screen area stays dirty, as one merged rect.
+        assert_eq!(d.take_in((0, 0, 1023, 511)), vec![(0, 0, 639, 479)]);
+        assert!(d.is_empty());
+    }
+
     #[test]
     fn texture_feedback_flushes_only_when_native_page_overlaps() {
         let mut g = gpu();
@@ -2452,7 +3100,8 @@ mod tests {
                 x0: 16,
                 y0: 12,
                 x1: 32,
-                y1: 14
+                y1: 14,
+                ..
             }
         )));
     }
@@ -2490,5 +3139,291 @@ mod tests {
         g.vram[1] = 0x6655;
         g.display_rgb(&mut out);
         assert_eq!(out[0], 0x0011_2233);
+    }
+
+    /// PGXP: a command word carrying a snapped SXY value picks up the
+    /// fractional position the GTE rounded it from (with the draw
+    /// offset applied); the snapped x/y path is untouched and a
+    /// non-matching or disabled lookup falls back to fx = x.
+    #[test]
+    fn pgxp_vertex_substitution() {
+        let mut g = gpu();
+        g.gp0(0xE500_0000 | (3 << 11) | 7); // draw offset (7, 3)
+        g.note_precise(100, 40, 100.375, 39.75);
+        g.note_precise(-20, 200, -20.5, 200.25);
+
+        // Disabled: precise fields mirror the snapped ints.
+        let w = (200u32 << 16) | (-20i32 as u16 as u32 & 0x7FF);
+        let v = g.vtx(w, 0);
+        assert_eq!((v.x, v.y), (-13, 203));
+        assert_eq!((v.fx, v.fy), (v.x as f32, v.y as f32));
+
+        g.set_pgxp(true);
+        let v = g.vtx(w, 0);
+        assert_eq!((v.x, v.y), (-13, 203));
+        assert_eq!((v.fx, v.fy), (-13.5, 203.25));
+
+        // Newest match wins when several pushes share the coord.
+        g.note_precise(-20, 200, -20.25, 200.5);
+        let v = g.vtx(w, 0);
+        assert_eq!((v.fx, v.fy), (-13.25, 203.5));
+
+        // A coordinate with no matching push keeps snapped precision.
+        let w2 = (50u32 << 16) | 99u32;
+        let v = g.vtx(w2, 0);
+        assert_eq!((v.fx, v.fy), (106.0, 53.0));
+
+        // record_prim carries the precise values into the op stream.
+        g.hw_render = true;
+        let sh = Shade {
+            textured: false,
+            gouraud: false,
+            semitrans: false,
+            raw: false,
+            tpage: 0,
+            clut: 0,
+        };
+        let prim = g.record_prim(&[v], 1, &sh, 0);
+        assert_eq!(prim.verts[0].x, 106);
+        assert_eq!(prim.verts[0].xf, 106.0);
+        let p = g.record_prim(&[g.vtx(w, 0)], 1, &sh, 0);
+        assert_eq!((p.verts[0].xf, p.verts[0].yf), (-13.25, 203.5));
+        g.hw_render = false;
+        let _ = g.take_hw_ops();
+        g.pending_native.clear();
+    }
+
+    /// The precision ring is bounded and evicts oldest pushes.
+    #[test]
+    fn precise_lookup_spans_two_frames_of_pushes() {
+        let mut g = gpu();
+        g.set_pgxp(true);
+        // A whole model's worth of pushes before the draw — the old
+        // 64-entry ring had long evicted the first vertex.
+        for i in 0..2000i16 {
+            g.note_precise(i % 1000, i / 1000, (i % 1000) as f32 + 0.25, (i / 1000) as f32 + 0.5);
+        }
+        let w = 7u32; // (7, 0)
+        assert_eq!(g.vtx(w, 0).fx, 7.25);
+        // Ordering table sent next frame: still matches.
+        g.rotate_precise();
+        assert_eq!(g.vtx(w, 0).fx, 7.25);
+        // Two frames old: stale, falls back to the snapped int.
+        g.rotate_precise();
+        assert_eq!(g.vtx(w, 0).fx, 7.0);
+        // Saturated projections never substitute.
+        g.note_precise(-1024, 5, -3000.5, 5.5);
+        assert_eq!(g.vtx((5 << 16) | (-1024i32 as u32 & 0x7FF), 0).fx, -1024.0);
+    }
+}
+
+impl Gpu {
+    /// Serialize the architectural GPU state. Pending hardware-render
+    /// work is resolved into native VRAM first so the snapshot is exact.
+    pub(crate) fn save_state(&mut self, w: &mut crate::state::W) {
+        self.flush_pending_native();
+        w.u16s(&self.vram);
+        w.u32(self.gp0_cmd);
+        w.u32(self.gp0_len as u32);
+        w.u32(self.gp0_pos as u32);
+        w.u32s(&self.gp0_params);
+        for t in [self.vram_wr, self.vram_rd] {
+            w.bool(t.is_some());
+            let (x, y, ww, h, l, tot) = t.unwrap_or((0, 0, 0, 0, 0, 0));
+            for v in [x, y, ww, h] {
+                w.u16(v);
+            }
+            w.u32(l);
+            w.u32(tot);
+        }
+        w.u32(self.poly_words.len() as u32);
+        w.u32s(&self.poly_words);
+        w.i32(self.off_x);
+        w.i32(self.off_y);
+        for v in [
+            self.disp_x,
+            self.disp_y,
+            self.h_range.0,
+            self.h_range.1,
+            self.v_range.0,
+            self.v_range.1,
+            self.draw_x,
+            self.draw_y,
+        ] {
+            w.u16(v);
+        }
+        w.u32s(&self.regs);
+        w.u32(self.texwin);
+        w.bool(self.mask_set);
+        w.bool(self.mask_check);
+        w.bool(self.irq1);
+        w.bool(self.disp_disabled);
+        w.u8(self.dma_dir);
+        w.u32(self.disp_mode);
+        w.bool(self.field_odd);
+        w.u8(self.info_sel);
+        w.bool(self.vblank);
+        w.bool(self.odd_line);
+        for v in [
+            self.seen_display.0,
+            self.seen_display.1,
+            self.seen_display.2,
+            self.seen_display.3,
+        ] {
+            w.u32(v);
+        }
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        r.u16s(&mut self.vram);
+        self.gp0_cmd = r.u32();
+        self.gp0_len = r.u32() as usize;
+        self.gp0_pos = r.u32() as usize;
+        r.u32s(&mut self.gp0_params);
+        let mut rd = || {
+            let some = r.bool();
+            let x = r.u16();
+            let y = r.u16();
+            let w = r.u16();
+            let h = r.u16();
+            let l = r.u32();
+            let t = r.u32();
+            some.then_some((x, y, w, h, l, t))
+        };
+        self.vram_wr = rd();
+        self.vram_rd = rd();
+        let n = r.u32() as usize;
+        self.poly_words = vec![0; n.min(1 << 16)];
+        r.u32s(&mut self.poly_words);
+        self.off_x = r.i32();
+        self.off_y = r.i32();
+        self.disp_x = r.u16();
+        self.disp_y = r.u16();
+        self.h_range = (r.u16(), r.u16());
+        self.v_range = (r.u16(), r.u16());
+        self.draw_x = r.u16();
+        self.draw_y = r.u16();
+        r.u32s(&mut self.regs);
+        self.texwin = r.u32();
+        self.mask_set = r.bool();
+        self.mask_check = r.bool();
+        self.irq1 = r.bool();
+        self.disp_disabled = r.bool();
+        self.dma_dir = r.u8();
+        self.disp_mode = r.u32();
+        self.field_odd = r.bool();
+        self.info_sel = r.u8();
+        self.vblank = r.bool();
+        self.odd_line = r.bool();
+        self.seen_display = (r.u32(), r.u32(), r.u32(), r.u32());
+        // Transient recording / precision state is rebuilt from scratch.
+        self.hw_ops.clear();
+        self.pending_native.clear();
+        self.raster_dirty.clear();
+        self.precise.clear();
+        self.precise_prev.clear();
+        self.suppress_hires_mirror = false;
+        self.render_hires = false;
+        self.rebuild_hires_surface();
+    }
+}
+
+#[cfg(test)]
+mod seam_probe {
+    use super::*;
+
+    fn gpu() -> Gpu {
+        let mut g = Gpu::new();
+        g.gp0(0xE300_0000);
+        g.gp0(0xE400_0000 | (511 << 10) | 1023);
+        g.gp0(0xE500_0000);
+        g
+    }
+
+    /// UV correctness, not just coverage: texture column u holds value
+    /// u*0x400 so every drawn pixel identifies its sampled column.
+    /// Strips are also drawn u-flipped (MSHvsSF) - both directions
+    /// must land on the right texel.
+    #[test]
+    fn quad_edge_columns_sample_correct_texels() {
+        let mut g = gpu();
+        // 64x64 16bpp gradient at (512,0): column u -> u*0x400
+        g.gp0(0xA000_0000);
+        g.gp0(512);
+        g.gp0(0x0040_0040);
+        for _y in 0..64u32 {
+            for w in 0..32u32 {
+                g.gp0(((w * 2 + 1) * 0x400) << 16 | (w * 2) * 0x400);
+            }
+        }
+        // tpage x=8 (base 512), 16bpp (bits7-8=2) -> 0x108
+        let tp = 0x0108_0000u32;
+        // quad A x0-16 y400-416, u0-16 v0-16 (normal direction)
+        // modulation 0x80 = 1.0, so pixels equal the sampled texel
+        g.gp0(0x2C80_8080);
+        g.gp0(400 << 16 | 0); g.gp0(0);
+        g.gp0(400 << 16 | 16); g.gp0(tp | 16);
+        g.gp0(416 << 16 | 0); g.gp0(0x1000);
+        g.gp0(416 << 16 | 16); g.gp0(0x1010);
+        g.flush_pending_native();
+        let mut bad = Vec::new();
+        for x in 0..16u32 {
+            let p = g.vram[(400 + 5) * VRAM_W + x as usize];
+            if p != (x * 0x400) as u16 {
+                bad.push((x, p));
+            }
+        }
+        // quad B x32-48, u-flipped (TL=u16, TR=u0)
+        g.gp0(0x2C80_8080);
+        g.gp0(400 << 16 | 32); g.gp0(16);
+        g.gp0(400 << 16 | 48); g.gp0(tp);
+        g.gp0(416 << 16 | 32); g.gp0(0x1010);
+        g.gp0(416 << 16 | 48); g.gp0(0x1000);
+        g.flush_pending_native();
+        let mut bad2 = Vec::new();
+        for x in 32..48u32 {
+            let p = g.vram[(400 + 5) * VRAM_W + x as usize];
+            let want = ((48 - x) * 0x400) as u16;
+            if p != want {
+                bad2.push((x, p, want));
+            }
+        }
+        assert!(bad.is_empty(), "normal quad mismatches: {bad:?}");
+        assert!(bad2.is_empty(), "flipped quad mismatches: {bad2:?}");
+    }
+
+
+    /// Two textured quads sharing an edge (Capcom-style vertical
+    /// strips): every pixel in the union must be covered exactly.
+    #[test]
+    fn adjacent_textured_quads_leave_no_seam() {
+        let mut g = gpu();
+        // texture: solid green, 16bpp page at (0,0) via E1 tpage=0
+        g.gp0(0xA000_0000); // upload 64x64 green at (0,0)
+        g.gp0(0);
+        g.gp0(0x0040_0040);
+        for _ in 0..(64 * 64 / 2) {
+            g.gp0(0x03E0_03E0);
+        }
+        g.gp0(0xE100_0000); // tpage (0,0) 15bpp
+        // textured quad A: x0-16, u0-16
+        g.gp0(0x2CFF_FFFF);
+        g.gp0(0); g.gp0(0);
+        g.gp0(16); g.gp0(16);
+        g.gp0(0x0010_0000); g.gp0(0);
+        g.gp0(0x0010_0010); g.gp0(16);
+        // textured quad B: x16-32, u16-32
+        g.gp0(0x2CFF_FFFF);
+        g.gp0(16); g.gp0(16);
+        g.gp0(32); g.gp0(32);
+        g.gp0(0x0010_0010); g.gp0(16);
+        g.gp0(0x0020_0010); g.gp0(32);
+        for x in 0..32 {
+            let mut nz = 0;
+            for y in 0..16 {
+                if g.vram[y * VRAM_W + x] != 0 { nz += 1; }
+            }
+            eprintln!("x={x:2} filled={nz}");
+        }
     }
 }

@@ -114,12 +114,30 @@ impl Mdec {
         self.out.len()
     }
 
+    /// CPU cycles the MDEC needs per output word at the current depth
+    /// — 448 cycles per decoded 8x8 block (DuckStation's measured
+    /// rate). A block yields 8 words at 4bpp and 16 at 8bpp; a colour
+    /// macroblock (6 blocks, 2688 cycles) yields 192 words at 24bpp
+    /// and 128 at 15bpp.
+    pub fn out_cycles_per_word(&self) -> u32 {
+        match self.depth() {
+            0 => 448 / 8,
+            1 => 448 / 16,
+            2 => 2688 / 192,
+            _ => 2688 / 128,
+        }
+    }
+
     pub fn write_cmd(&mut self, v: u32) {
         if self.state != State::Idle && self.remaining > 0 {
             self.param(v);
             return;
         }
         self.cmd = v;
+        if std::env::var_os("PSX_MDEC_LOG").is_some() {
+            eprintln!("mdec cmd {v:08x} cmd={} depth={} signed={} b15={} words={}",
+                v >> 29, (v >> 27) & 3, (v >> 26) & 1, (v >> 25) & 1, v & 0xFFFF);
+        }
         match v >> 29 {
             1 => {
                 self.state = State::Decode;
@@ -277,7 +295,8 @@ impl Mdec {
                 }
                 // each pass scales by 2^-16 (matrix is 2x orthonormal
                 // in 1.15 fixed point)
-                blk[x + y * 8] = ((sum + (1 << 31)) >> 32) as i32;
+                // the hardware saturates every IDCT output to a signed byte
+                blk[x + y * 8] = (((sum + (1 << 31)) >> 32) as i32).clamp(-128, 127);
             }
         }
     }
@@ -421,6 +440,26 @@ mod tests {
         assert_eq!(m.read_stat() & (1 << 29), 0);
     }
 
+    /// MDEC-out DMA must complete at decode speed, not bus speed:
+    /// Galerians' double-buffered strip uploader refilled both
+    /// buffers before the GPU took the first, repeating stale columns
+    /// across half of every movie frame.
+    #[test]
+    fn out_dma_is_paced_at_macroblock_decode_rate() {
+        let mut m = Mdec::new();
+        // 24bpp decode: one colour macroblock = 192 words, 2688 cycles.
+        m.write_cmd(0x3000_0000 | (2 << 27));
+        assert_eq!(192 * m.out_cycles_per_word(), 2688);
+        // 15bpp: 128 words per macroblock, same decode time.
+        m.write_ctrl(1 << 31);
+        m.write_cmd(0x3000_0000 | (3 << 27));
+        assert_eq!(128 * m.out_cycles_per_word(), 2688);
+        // 4bpp mono: one 8x8 block = 8 words, 448 cycles.
+        m.write_ctrl(1 << 31);
+        m.write_cmd(0x2000_0000);
+        assert_eq!(8 * m.out_cycles_per_word(), 448);
+    }
+
     #[test]
     fn incomplete_color_macroblock_is_not_consumed() {
         let mut m = Mdec::new();
@@ -430,5 +469,73 @@ mod tests {
         }
         assert_eq!(m.halfwords.len(), 10);
         assert_eq!(m.out_len(), 0);
+    }
+}
+
+impl Mdec {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u8(match self.state {
+            State::Idle => 0,
+            State::Decode => 1,
+            State::QuantTable => 2,
+            State::ScaleTable => 3,
+        });
+        w.u32(self.remaining);
+        w.u32(self.cmd);
+        w.u32(self.halfwords.len() as u32);
+        for &h in &self.halfwords {
+            w.u16(h);
+        }
+        w.u32(self.table_buf.len() as u32);
+        w.u32s(&self.table_buf);
+        w.raw(&self.quant_y);
+        w.raw(&self.quant_c);
+        for &s in &self.scale {
+            w.i16(s);
+        }
+        w.u32(self.out.len() as u32);
+        for &o in &self.out {
+            w.u32(o);
+        }
+        w.bool(self.dma_in);
+        w.bool(self.dma_out);
+        w.u32(self.block_idx);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        self.state = match r.u8() {
+            1 => State::Decode,
+            2 => State::QuantTable,
+            3 => State::ScaleTable,
+            _ => State::Idle,
+        };
+        self.remaining = r.u32();
+        self.cmd = r.u32();
+        let n = r.u32() as usize;
+        self.halfwords.clear();
+        for _ in 0..n.min(1 << 20) {
+            let h = r.u16();
+            self.halfwords.push_back(h);
+        }
+        let n = r.u32() as usize;
+        self.table_buf.clear();
+        for _ in 0..n.min(1 << 10) {
+            let v = r.u32();
+            self.table_buf.push(v);
+        }
+        r.raw_into(&mut self.quant_y);
+        r.raw_into(&mut self.quant_c);
+        for s in &mut self.scale {
+            *s = r.i16();
+        }
+        let n = r.u32() as usize;
+        self.out.clear();
+        for _ in 0..n.min(1 << 22) {
+            let v = r.u32();
+            self.out.push_back(v);
+        }
+        self.dma_in = r.bool();
+        self.dma_out = r.bool();
+        self.block_idx = r.u32();
     }
 }

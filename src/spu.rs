@@ -59,7 +59,12 @@ impl Ramp {
             cycles *= 4;
         }
         if exp && dec {
-            delta = delta * level / 0x8000;
+            // Arithmetic shift (floor), as the hardware does: `/`
+            // truncated toward zero, so once delta*level < 0x8000 the
+            // step was 0 and an exponential release stalled at a small
+            // non-zero level forever (GT2 polls every voice's envelope
+            // for 0 after the BIOS chime and hung on its legal screen).
+            delta = (delta * level) >> 15;
         }
         self.wait = cycles - 1;
         (level + delta).clamp(0, 0x7FFF)
@@ -682,5 +687,177 @@ impl Spu {
         let v = self.ram16(a) as u16 as u32 | (self.ram16(a + 2) as u16 as u32) << 16;
         self.taddr = (a + 4) & RAM_MASK;
         v
+    }
+}
+
+impl Voice {
+    fn save_state(&self, w: &mut crate::state::W) {
+        for v in self.vol {
+            w.u16(v);
+        }
+        for v in self.vol_level {
+            w.i32(v);
+        }
+        for r in self.vol_ramp {
+            w.u32(r.wait);
+        }
+        w.u16(self.pitch);
+        for v in [self.start, self.repeat, self.adsr, self.addr] {
+            w.u32(v);
+        }
+        for s in self.samples {
+            w.i16(s);
+        }
+        for s in self.prev {
+            w.i16(s);
+        }
+        w.u32(self.counter);
+        for h in self.hist {
+            w.i32(h);
+        }
+        w.u8(self.flags);
+        w.i32(self.level);
+        w.u8(match self.phase {
+            Phase::Attack => 0,
+            Phase::Decay => 1,
+            Phase::Sustain => 2,
+            Phase::Release => 3,
+            Phase::Off => 4,
+        });
+        w.u32(self.ramp.wait);
+        w.i32(self.out);
+        w.bool(self.repeat_locked);
+    }
+
+    fn load_state(&mut self, r: &mut crate::state::R) {
+        for v in &mut self.vol {
+            *v = r.u16();
+        }
+        for v in &mut self.vol_level {
+            *v = r.i32();
+        }
+        for q in &mut self.vol_ramp {
+            q.wait = r.u32();
+        }
+        self.pitch = r.u16();
+        self.start = r.u32();
+        self.repeat = r.u32();
+        self.adsr = r.u32();
+        self.addr = r.u32();
+        for s in &mut self.samples {
+            *s = r.i16();
+        }
+        for s in &mut self.prev {
+            *s = r.i16();
+        }
+        self.counter = r.u32();
+        for h in &mut self.hist {
+            *h = r.i32();
+        }
+        self.flags = r.u8();
+        self.level = r.i32();
+        self.phase = match r.u8() {
+            0 => Phase::Attack,
+            1 => Phase::Decay,
+            2 => Phase::Sustain,
+            3 => Phase::Release,
+            _ => Phase::Off,
+        };
+        self.ramp.wait = r.u32();
+        self.out = r.i32();
+        self.repeat_locked = r.bool();
+    }
+}
+
+impl Spu {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u16s(&self.regs);
+        w.raw(&self.ram);
+        for v in &self.voices {
+            v.save_state(w);
+        }
+        w.u16(self.cnt);
+        w.bool(self.stat_irq);
+        w.bool(self.pending_irq);
+        for v in [self.irq_addr, self.taddr, self.endx, self.kon_pending, self.koff_pending] {
+            w.u32(v);
+        }
+        for v in self.main_vol {
+            w.i32(v);
+        }
+        for v in self.cd_vol {
+            w.i32(v);
+        }
+        w.i32(self.noise_level);
+        w.i32(self.noise_timer);
+        w.u32(self.capture_pos);
+        w.u32(self.cyc);
+        w.u32(self.rev_cur);
+        w.bool(self.rev_odd);
+        for v in self.rev_in {
+            w.i32(v);
+        }
+        for v in self.rev_out {
+            w.i32(v);
+        }
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        r.u16s(&mut self.regs);
+        r.raw_into(&mut self.ram);
+        for v in &mut self.voices {
+            v.load_state(r);
+        }
+        self.cnt = r.u16();
+        self.stat_irq = r.bool();
+        self.pending_irq = r.bool();
+        self.irq_addr = r.u32();
+        self.taddr = r.u32();
+        self.endx = r.u32();
+        self.kon_pending = r.u32();
+        self.koff_pending = r.u32();
+        for v in &mut self.main_vol {
+            *v = r.i32();
+        }
+        for v in &mut self.cd_vol {
+            *v = r.i32();
+        }
+        self.noise_level = r.i32();
+        self.noise_timer = r.i32();
+        self.capture_pos = r.u32();
+        self.cyc = r.u32();
+        self.rev_cur = r.u32();
+        self.rev_odd = r.bool();
+        for v in &mut self.rev_in {
+            *v = r.i32();
+        }
+        for v in &mut self.rev_out {
+            *v = r.i32();
+        }
+        self.out.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ramp;
+
+    /// An exponential release must reach exactly 0. Truncating division
+    /// zeroed the step at low levels, leaving voices parked at a tiny
+    /// non-zero envelope forever — GT2 waits for every voice to read 0
+    /// after the BIOS chime and never left its legal screen.
+    #[test]
+    fn exponential_release_reaches_zero() {
+        for shift in [0u32, 4, 8, 10, 11, 13] {
+            let mut r = Ramp::default();
+            let mut level = 0x7FFF;
+            for _ in 0..50_000_000u32 {
+                level = r.step(level, true, true, shift, 0);
+                if level == 0 {
+                    break;
+                }
+            }
+            assert_eq!(level, 0, "release with shift {shift} stalled");
+        }
     }
 }

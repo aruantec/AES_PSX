@@ -242,3 +242,35 @@ impl Timers {
         }
     }
 }
+
+impl Timers {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        for c in &self.t {
+            w.u16(c.count);
+            w.u32(c.mode);
+            w.u16(c.target);
+            w.bool(c.fired);
+            w.bool(c.released);
+            w.bool(c.paused);
+            w.u32(c.div8);
+        }
+        w.u16(self.pending_irq);
+        w.bool(self.in_hblank);
+        w.bool(self.in_vblank);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        for c in &mut self.t {
+            c.count = r.u16();
+            c.mode = r.u32();
+            c.target = r.u16();
+            c.fired = r.bool();
+            c.released = r.bool();
+            c.paused = r.bool();
+            c.div8 = r.u32();
+        }
+        self.pending_irq = r.u16();
+        self.in_hblank = r.bool();
+        self.in_vblank = r.bool();
+    }
+}

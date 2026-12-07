@@ -23,6 +23,7 @@ pub mod mdec;
 pub mod sio;
 pub mod snapshot;
 pub mod spu;
+pub mod state;
 pub mod timers;
 
 use bus::Bus;
@@ -145,6 +146,12 @@ impl Emulator {
 
     pub fn hw_render(&self) -> bool {
         self.bus.gpu.hw_render()
+    }
+
+    /// Sub-pixel vertex precision (PGXP-style wobble fix) for the
+    /// host-GPU op stream — snapped rasterization is unaffected.
+    pub fn set_pgxp(&mut self, on: bool) {
+        self.bus.gpu.set_pgxp(on);
     }
 
     /// Drain the recorded hardware-render op stream for this frame.
@@ -461,6 +468,8 @@ impl Emulator {
                 self.bus.timers.set_vblank(in_vb);
                 if in_vb {
                     self.bus.irq.raise(irq::VBLANK);
+                    gpu.age_pending_native();
+                    gpu.rotate_precise();
                     self.frame_done = true;
                     self.frames += 1;
                 }
@@ -559,6 +568,14 @@ impl Emulator {
         if c.mode() == dma::Mode::Slice {
             b.dma.ch[ch].bcr &= 0xFFFF;
         }
+        if ch == 1 {
+            // Output is decoded up front, but the real transfer is paced
+            // by the MDEC's decode rate - completing at bus speed (~14x
+            // too fast) let double-buffered strip uploaders (Galerians)
+            // refill both buffers before the GPU upload of the first,
+            // so half of every movie frame repeated stale columns.
+            return Some(words * b.mdec.out_cycles_per_word());
+        }
         Some(words)
     }
 
@@ -568,5 +585,102 @@ impl Emulator {
     }
     pub fn restore(&mut self, st: &snapshot::State) {
         snapshot::State::apply(self, st);
+    }
+}
+
+const STATE_MAGIC: u32 = 0x5653_5241; // "ARSV"
+const STATE_VERSION: u32 = 1;
+
+impl Emulator {
+    fn bios_tag(&self) -> [u8; 8] {
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(&self.bus.bios);
+        let mut t = [0u8; 8];
+        t.copy_from_slice(&h[..8]);
+        t
+    }
+
+    /// Serialize the whole machine (CPU, RAM, every device, the video
+    /// timing model). The disc itself is not included - a state only
+    /// restores into an emulator running the same disc and BIOS.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        let mut w = state::W::new();
+        self.cpu.save_state(&mut w);
+        self.bus.save_state(&mut w);
+        w.u64(self.cycles);
+        w.u64(self.frames);
+        w.bool(self.frame_done);
+        w.bool(self.cd_line);
+        w.bool(self.gpu_irq_line);
+        w.u64(self.video.frac);
+        w.u32(self.video.line_pos);
+        w.u32(self.video.line);
+        w.bool(self.video.hblank);
+        w.bool(self.video.vblank);
+        w.u32(self.video.dot_acc);
+        w.bool(self.video.field);
+        w.bool(self.fast_exe.is_some());
+        if let Some(e) = &self.fast_exe {
+            w.blob(&e.data);
+        }
+        let payload = w.0;
+        let mut out = Vec::with_capacity(payload.len() + 24);
+        out.extend_from_slice(&STATE_MAGIC.to_le_bytes());
+        out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.bios_tag());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&state::checksum(&payload).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Restore a state produced by `save_state`. The container is
+    /// validated (magic, version, BIOS, length, checksum) before any
+    /// machine state is touched.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        if data.len() < 24 {
+            return Err("savestate too short");
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+        if u32_at(0) != STATE_MAGIC {
+            return Err("not an AruanPSX savestate");
+        }
+        if u32_at(4) != STATE_VERSION {
+            return Err("savestate version mismatch");
+        }
+        if data[8..16] != self.bios_tag() {
+            return Err("savestate was made with a different BIOS");
+        }
+        let (len, csum) = (u32_at(16) as usize, u32_at(20));
+        let Some(payload) = data.get(24..24 + len) else {
+            return Err("savestate truncated");
+        };
+        if state::checksum(payload) != csum {
+            return Err("savestate corrupt");
+        }
+        let mut r = state::R::new(payload);
+        self.cpu.load_state(&mut r);
+        self.bus.load_state(&mut r);
+        self.cycles = r.u64();
+        self.frames = r.u64();
+        self.frame_done = r.bool();
+        self.cd_line = r.bool();
+        self.gpu_irq_line = r.bool();
+        self.video.frac = r.u64();
+        self.video.line_pos = r.u32();
+        self.video.line = r.u32();
+        self.video.hblank = r.bool();
+        self.video.vblank = r.bool();
+        self.video.dot_acc = r.u32();
+        self.video.field = r.bool();
+        self.fast_exe = if r.bool() {
+            Some(PendingExe { data: r.blob() })
+        } else {
+            None
+        };
+        if !r.ok || !r.at_end() {
+            return Err("savestate layout mismatch");
+        }
+        Ok(())
     }
 }

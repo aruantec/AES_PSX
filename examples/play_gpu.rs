@@ -1757,10 +1757,10 @@ impl HwRenderer {
         let mut out: Vec<GpuVert> = Vec::with_capacity(4);
         if p.flags & HF::LINE != 0 {
             let (a, b) = (&p.verts[0], &p.verts[1]);
-            let (dx, dy) = ((b.x - a.x) as f32, (b.y - a.y) as f32);
+            let (dx, dy) = (b.xf - a.xf, b.yf - a.yf);
             let len = (dx * dx + dy * dy).sqrt().max(1e-6);
             let (px, py) = (-dy / len * 0.5, dx / len * 0.5);
-            let (ax, ay, bx, by) = (a.x as f32, a.y as f32, b.x as f32, b.y as f32);
+            let (ax, ay, bx, by) = (a.xf, a.yf, b.xf, b.yf);
             let (ca, cb) = (col_of(a), col_of(b));
             out.push(mk(ax - px, ay - py, 0.0, 0.0, ca, flags));
             out.push(mk(bx - px, by - py, 0.0, 0.0, cb, flags));
@@ -1775,7 +1775,7 @@ impl HwRenderer {
                     u = v.u as f32 - 0.5;
                     vv = v.v as f32 - 0.5;
                 }
-                out.push(mk(v.x as f32, v.y as f32, u, vv, col_of(v), flags));
+                out.push(mk(v.xf, v.yf, u, vv, col_of(v), flags));
             }
         }
         let idx: &[u32] = if p.flags & HF::LINE != 0 || p.n == 4 {
@@ -1903,7 +1903,7 @@ impl HwRenderer {
         self.draws.clear();
         for op in ops {
             match *op {
-                HwOp::Upload { x0, y0, x1, y1 } | HwOp::Resolve { x0, y0, x1, y1 } => {
+                HwOp::Upload { x0, y0, x1, y1, .. } | HwOp::Resolve { x0, y0, x1, y1, .. } => {
                     self.upload_rect(
                         queue,
                         vram,
@@ -2562,6 +2562,7 @@ fn main() {
     let mut crt_filter = None;
     let mut pad_start_code = None;
     let mut pad_select_code = None;
+    let mut pgxp = false;
     let mut window_size = PhysicalSize::new(960, 720);
     for arg in &args {
         if let Some(value) = arg.strip_prefix("--res=") {
@@ -2600,6 +2601,9 @@ fn main() {
                 std::process::exit(2);
             }));
         }
+        if arg == "--pgxp" {
+            pgxp = true;
+        }
     }
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let Some(cue) = pos.first() else {
@@ -2615,6 +2619,7 @@ fn main() {
     let mut emulator = Emulator::new(std::fs::read(bios_path).expect("read BIOS"));
     emulator.set_dynarec_enabled(dynarec);
     emulator.set_hw_render(internal_scale > 1 && !sw_render);
+    emulator.set_pgxp(pgxp);
     if !emulator.set_internal_resolution_scale(internal_scale) {
         eprintln!("internal resolution scale {internal_scale}x is unsupported");
         std::process::exit(2);

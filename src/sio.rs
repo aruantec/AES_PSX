@@ -475,3 +475,110 @@ impl Sio {
         }
     }
 }
+
+impl Sio {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u16(self.ctrl);
+        w.u16(self.mode);
+        w.u16(self.baud);
+        w.bool(self.rx.is_some());
+        w.u8(self.rx.unwrap_or(0));
+        w.bool(self.tx.is_some());
+        let (tb, tt) = self.tx.unwrap_or((0, 0));
+        w.u8(tb);
+        w.u64(tt);
+        w.bool(self.ack_at.is_some());
+        w.u64(self.ack_at.unwrap_or(0));
+        w.u64(self.ack_until);
+        w.bool(self.ack_level);
+        w.bool(self.irq_flag);
+        w.bool(self.pending_irq);
+        for p in &self.pads {
+            w.u8(p.pos);
+            w.u16(p.buttons);
+        }
+        for c in &self.cards {
+            w.u8(c.cmd);
+            w.u32(c.pos as u32);
+            w.u32(c.addr as u32);
+            w.u8(c.prev);
+            w.u8(c.chk);
+            w.blob(&c.data);
+            w.u8(c.flag);
+            w.raw(&c.wbuf);
+        }
+        for b in self.pad_connected {
+            w.bool(b);
+        }
+        for b in self.card_inserted {
+            w.bool(b);
+        }
+        w.u8(match self.dev {
+            Dev::None => 0,
+            Dev::Pad => 1,
+            Dev::Card => 2,
+            Dev::Dead => 3,
+        });
+        w.u16(self.sio1_ctrl);
+        w.u16(self.sio1_mode);
+        w.u16(self.sio1_baud);
+        w.u64(self.next_event);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        self.ctrl = r.u16();
+        self.mode = r.u16();
+        self.baud = r.u16();
+        let some = r.bool();
+        let v = r.u8();
+        self.rx = some.then_some(v);
+        let some = r.bool();
+        let tb = r.u8();
+        let tt = r.u64();
+        self.tx = some.then_some((tb, tt));
+        let some = r.bool();
+        let v = r.u64();
+        self.ack_at = some.then_some(v);
+        self.ack_until = r.u64();
+        self.ack_level = r.bool();
+        self.irq_flag = r.bool();
+        self.pending_irq = r.bool();
+        for p in &mut self.pads {
+            p.pos = r.u8();
+            p.buttons = r.u16();
+        }
+        for c in &mut self.cards {
+            c.cmd = r.u8();
+            c.pos = r.u32() as usize;
+            c.addr = r.u32() as usize;
+            c.prev = r.u8();
+            c.chk = r.u8();
+            let d = r.blob();
+            if d.len() == c.data.len() {
+                c.data = d;
+            } else {
+                r.ok = false;
+            }
+            c.flag = r.u8();
+            r.raw_into(&mut c.wbuf);
+            // The slot-1 file is rewritten from the restored image.
+            c.dirty = true;
+        }
+        for b in &mut self.pad_connected {
+            *b = r.bool();
+        }
+        for b in &mut self.card_inserted {
+            *b = r.bool();
+        }
+        self.dev = match r.u8() {
+            1 => Dev::Pad,
+            2 => Dev::Card,
+            3 => Dev::Dead,
+            _ => Dev::None,
+        };
+        self.sio1_ctrl = r.u16();
+        self.sio1_mode = r.u16();
+        self.sio1_baud = r.u16();
+        self.next_event = r.u64();
+    }
+}

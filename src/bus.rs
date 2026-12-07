@@ -393,3 +393,47 @@ pub fn bios_region(bios: &[u8]) -> u8 {
     }
     b'A'
 }
+
+impl Bus {
+    pub(crate) fn save_state(&mut self, w: &mut crate::state::W) {
+        w.raw(&self.ram);
+        w.raw(&self.scratch);
+        self.irq.save_state(w);
+        self.dma.save_state(w);
+        self.timers.save_state(w);
+        self.gpu.save_state(w);
+        self.spu.save_state(w);
+        self.cdrom.save_state(w);
+        self.mdec.save_state(w);
+        self.sio.save_state(w);
+        w.u64(self.now);
+        w.u32s(&self.mem_ctrl);
+        w.u32(self.ram_size);
+        w.u32(self.cache_control);
+        w.u8(self.post_led);
+        w.bool(self.cache_isolated);
+        w.u32(self.stall);
+        w.u32s(&self.icache_tag);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        r.raw_into(&mut self.ram);
+        r.raw_into(&mut self.scratch);
+        self.irq.load_state(r);
+        self.dma.load_state(r);
+        self.timers.load_state(r);
+        self.gpu.load_state(r);
+        self.spu.load_state(r);
+        self.cdrom.load_state(r);
+        self.mdec.load_state(r);
+        self.sio.load_state(r);
+        self.now = r.u64();
+        r.u32s(&mut self.mem_ctrl);
+        self.ram_size = r.u32();
+        self.cache_control = r.u32();
+        self.post_led = r.u8();
+        self.cache_isolated = r.bool();
+        self.stall = r.u32();
+        r.u32s(&mut self.icache_tag);
+    }
+}

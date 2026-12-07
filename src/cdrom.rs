@@ -224,12 +224,15 @@ impl CdRom {
         }
     }
 
-    /// Absolute disc LBA (relative to 00:02:00) → disc-image LBA.
+    /// Absolute disc LBA → (track number, INDEX 01 LBA). Track
+    /// boundaries are INDEX 00 (physical start) — a head inside a
+    /// track's pregap is already "in" that track, which is what CD-DA
+    /// autopause and the position reports need.
     fn track_of(&self, lba: u32) -> (u32, u32) {
         let mut hit = (1u32, 0u32);
         if let Some(d) = &self.disc {
             for (i, t) in d.tracks.iter().enumerate() {
-                if t.index_lba <= lba {
+                if t.index0_lba <= lba {
                     hit = (i as u32 + 1, t.index_lba);
                 }
             }
@@ -476,6 +479,9 @@ impl CdRom {
 
     fn dispatch(&mut self, cmd: u8, now: u64) {
         let params: Vec<u8> = self.params.drain(..).collect();
+        if std::env::var_os("PSX_CDDEBUG").is_some() {
+            eprintln!("[cd] cmd={cmd:02X} params={params:02X?} head={} mode={:02X}", self.head, self.mode);
+        }
         let p = |i: usize| params.get(i).copied().unwrap_or(0);
         let t = now + ACK_DELAY;
         let needs_disc =
@@ -760,5 +766,153 @@ impl CdRom {
             _ => {}
         }
         self.irq_line = self.int_flag & self.int_enable & 0x1F != 0;
+    }
+}
+
+impl CdAudio {
+    fn save_state(&self, w: &mut crate::state::W) {
+        w.u32(self.fifo.len() as u32);
+        for &(l, r) in &self.fifo {
+            w.i16(l);
+            w.i16(r);
+        }
+        w.raw(&self.vol);
+        w.bool(self.muted);
+        for h in self.xa_hist {
+            for v in h {
+                w.i32(v);
+            }
+        }
+        w.u32(self.rs_phase);
+        w.i32(self.rs_prev.0);
+        w.i32(self.rs_prev.1);
+    }
+
+    fn load_state(&mut self, r: &mut crate::state::R) {
+        let n = r.u32() as usize;
+        self.fifo.clear();
+        for _ in 0..n.min(1 << 20) {
+            let l = r.i16();
+            let rr = r.i16();
+            self.fifo.push_back((l, rr));
+        }
+        r.raw_into(&mut self.vol);
+        self.muted = r.bool();
+        for h in &mut self.xa_hist {
+            for v in h {
+                *v = r.i32();
+            }
+        }
+        self.rs_phase = r.u32();
+        self.rs_prev = (r.i32(), r.i32());
+    }
+}
+
+fn save_deque(w: &mut crate::state::W, d: &VecDeque<u8>) {
+    w.u32(d.len() as u32);
+    for &b in d {
+        w.u8(b);
+    }
+}
+
+fn load_deque(r: &mut crate::state::R, d: &mut VecDeque<u8>) {
+    let n = r.u32() as usize;
+    d.clear();
+    for _ in 0..n.min(1 << 20) {
+        let b = r.u8();
+        d.push_back(b);
+    }
+}
+
+impl CdRom {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u8(self.index);
+        save_deque(w, &self.params);
+        save_deque(w, &self.resp);
+        w.u32(self.queue.len() as u32);
+        for q in &self.queue {
+            w.u64(q.at);
+            w.u8(q.int);
+            w.blob(&q.bytes);
+            w.bool(q.sector.is_some());
+            if let Some(s) = &q.sector {
+                w.raw(&s[..]);
+            }
+            w.bool(q.asynch);
+        }
+        w.u8(self.int_flag);
+        w.u8(self.int_enable);
+        w.u8(self.request);
+        w.raw(&self.vol_pending);
+        w.u8(self.mode);
+        w.u8(self.stat);
+        w.u32(self.loc);
+        w.bool(self.loc_pending);
+        w.u32(self.head);
+        w.bool(self.reading);
+        w.bool(self.playing);
+        w.u64(self.next_sector_at);
+        w.u8(self.filter_file);
+        w.u8(self.filter_chan);
+        w.raw(&self.sector[..]);
+        w.raw(&self.last_hdr);
+        save_deque(w, &self.data);
+        w.u32(self.play_end);
+        w.u32(self.report_ctr);
+        self.audio.save_state(w);
+        w.bool(self.adp_mute);
+        w.bool(self.irq_line);
+        w.u64(self.now);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        self.index = r.u8();
+        load_deque(r, &mut self.params);
+        load_deque(r, &mut self.resp);
+        let n = r.u32() as usize;
+        self.queue.clear();
+        for _ in 0..n.min(4096) {
+            let at = r.u64();
+            let int = r.u8();
+            let bytes = r.blob();
+            let sector = if r.bool() {
+                let mut b = Box::new([0u8; SECTOR_RAW]);
+                r.raw_into(&mut b[..]);
+                Some(b)
+            } else {
+                None
+            };
+            let asynch = r.bool();
+            self.queue.push_back(Reply {
+                at,
+                int,
+                bytes,
+                sector,
+                asynch,
+            });
+        }
+        self.int_flag = r.u8();
+        self.int_enable = r.u8();
+        self.request = r.u8();
+        r.raw_into(&mut self.vol_pending);
+        self.mode = r.u8();
+        self.stat = r.u8();
+        self.loc = r.u32();
+        self.loc_pending = r.bool();
+        self.head = r.u32();
+        self.reading = r.bool();
+        self.playing = r.bool();
+        self.next_sector_at = r.u64();
+        self.filter_file = r.u8();
+        self.filter_chan = r.u8();
+        r.raw_into(&mut self.sector[..]);
+        r.raw_into(&mut self.last_hdr);
+        load_deque(r, &mut self.data);
+        self.play_end = r.u32();
+        self.report_ctr = r.u32();
+        self.audio.load_state(r);
+        self.adp_mute = r.bool();
+        self.irq_line = r.bool();
+        self.now = r.u64();
     }
 }

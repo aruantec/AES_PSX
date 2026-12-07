@@ -47,6 +47,11 @@ pub struct Gte {
     pub mac: [i64; 4],
     /// Working flag accumulator during a command.
     flag: u32,
+    /// Sub-pixel screen positions from the last command's SXY pushes —
+    /// (snapped_x, snapped_y, precise_x, precise_y) in native pixels.
+    /// The CPU drains this into the GPU's precision ring after every
+    /// command; it is transient pipeline state, not register state.
+    pub sxy_precise: Vec<(i16, i16, f32, f32)>,
 }
 
 impl Gte {
@@ -56,6 +61,7 @@ impl Gte {
             ctrl: [0; 32],
             mac: [0; 4],
             flag: 0,
+            sxy_precise: Vec::new(),
         }
     }
 
@@ -135,13 +141,11 @@ impl Gte {
     fn a(&mut self, i: usize, v: i64) -> i64 {
         if v > MAC44_POS {
             self.flag |= 1 << FLAG_MAC_POS[i];
-            MAC44_POS
         } else if v < MAC44_NEG {
             self.flag |= 1 << FLAG_MAC_NEG[i];
-            MAC44_NEG
-        } else {
-            v
         }
+        // The accumulator is 44-bit: overflow wraps, it never clamps.
+        ((v + (1 << 43)) & 0xFFF_FFFF_FFFF) - (1 << 43)
     }
 
     /// MAC0 32-bit overflow check; returns the stored low-32 value.
@@ -212,7 +216,10 @@ impl Gte {
     /// Store MAC1-3 (i=0..2 → data 25..27).
     #[inline]
     fn set_mac(&mut self, i: usize, v: i64) {
-        self.mac[1 + i] = v;
+        // MAC registers hold the low 32 bits of the accumulator —
+        // every downstream consumer (IRn saturation, FIFO push,
+        // GPL/far-color bases) sees the truncated value.
+        self.mac[1 + i] = v as i32 as i64;
         self.data[25 + i] = v as i32 as u32;
     }
     #[inline]
@@ -221,10 +228,11 @@ impl Gte {
         self.mac[i]
     }
 
-    fn push_sxy(&mut self, x: i64, y: i64) {
+    fn push_sxy(&mut self, x: i64, y: i64, px: f32, py: f32) {
         self.data[12] = self.data[13];
         self.data[13] = self.data[14];
         self.data[14] = ((x as i32 as u16) as u32) | (((y as i32 as u16) as u32) << 16);
+        self.sxy_precise.push((x as i16, y as i16, px, py));
     }
 
     fn push_sz(&mut self, z: i64) {
@@ -275,7 +283,7 @@ impl Gte {
         for i in 1..=3 {
             let mut t = self.a(i - 1, self.fc(i - 1) << 12);
             t = self.a(i - 1, t - self.mac(i));
-            let iv = self.lim_ir(i, t >> sh, false);
+            let iv = self.lim_ir(i, (t >> sh) as i32 as i64, false);
             self.set_ir(i, iv);
             let m = self.a(i - 1, self.mac(i) + iv * ir0);
             self.set_mac(i - 1, m);
@@ -283,8 +291,8 @@ impl Gte {
     }
 
     /// Core 3x3 matrix multiply: MACn = (Tn*1000h + Mn1*V1 + Mn2*V2 +
-    /// Mn3*V3) SAR (sf*12); IRn = MACn saturated (lm).
-    /// `t` is the translation term in raw 32-bit units (None → 0).
+    /// Mn3*V3) SAR (sf*12); IRn = MACn saturated (lm). The 44-bit
+    /// accumulator shifts first, then truncates to the 32-bit register.
     fn mul_mat_vec(&mut self, m: [i64; 9], v: [i64; 3], t: [i64; 3], sf: u32, lm: bool) {
         let sh = sf * 12;
         for i in 0..3 {
@@ -294,7 +302,7 @@ impl Gte {
             acc = self.a(i, acc + m[i * 3 + 2] * v[2]);
             let mac = acc >> sh;
             self.set_mac(i, mac);
-            let iv = self.lim_ir(i + 1, mac, lm);
+            let iv = self.lim_ir(i + 1, mac as i32 as i64, lm);
             self.set_ir(i + 1, iv);
         }
     }
@@ -360,7 +368,7 @@ impl Gte {
 
     /// One RTPS pass on vertex vi. `depth` runs the DQA/DQB→IR0 tail
     /// (RTPT does it only for the last vertex).
-    fn rtps(&mut self, vi: usize, sf: u32, depth: bool) {
+    fn rtps(&mut self, vi: usize, sf: u32, lm: bool, depth: bool) {
         let sh = sf * 12;
         let v = [self.v(vi, 0), self.v(vi, 1), self.v(vi, 2)];
         let rt = self.matrix(0);
@@ -375,24 +383,21 @@ impl Gte {
             let mac = acc[i] >> sh;
             self.set_mac(i, mac);
         }
-        // IR1/IR2: saturated -8000h..+7FFFh (RTPS ignores lm)
+        // IR1-3: saturated from the 32-bit MAC registers, lm applies.
+        // IR3's FLAG.22 is not the saturation flag of that value —
+        // it range-checks the SAR-12 lane (same input as SZ3).
         for i in 0..2 {
-            let iv = self.lim_ir(i + 1, acc[i] >> sh, false);
+            let iv = self.lim_ir(i + 1, self.mac(i + 1), lm);
             self.set_ir(i + 1, iv);
         }
-        // IR3 quirk: saturated from MAC3, but FLAG.22 is raised only
-        // when (MAC3 SAR 12) exceeds s16 — with sf=1 those coincide.
-        if sf == 0 {
-            self.set_ir(3, acc[2].clamp(-0x8000, 0x7FFF));
-            if !(-0x8000..=0x7FFF).contains(&(acc[2] >> 12)) {
-                self.flag |= 1 << 22;
-            }
-        } else {
-            let iv = self.lim_ir(3, acc[2] >> 12, false);
-            self.set_ir(3, iv);
+        let v3 = acc[2] >> 12;
+        if !(-0x8000..=0x7FFF).contains(&v3) {
+            self.flag |= 1 << 22;
         }
-        // SZ3 = unshifted accumulator >> 12, saturated u16
-        let sz3 = self.lim_u16(acc[2] >> 12);
+        let lo3 = if lm { 0 } else { -0x8000 };
+        self.set_ir(3, self.mac(3).clamp(lo3, 0x7FFF));
+        // SZ3 = accumulator >> 12, saturated u16
+        let sz3 = self.lim_u16(v3);
         self.push_sz(sz3);
         // screen projection
         let n = self.divide(self.h() as u32, sz3 as u32);
@@ -402,7 +407,9 @@ impl Gte {
         let y0 = n * self.ir(2) + self.ofy();
         self.set_mac0(y0);
         let sy = self.lim_sxy(13, y0 >> 16);
-        self.push_sxy(sx, sy);
+        // x0/y0 are 16.16 fixed — the fractional part is the sub-pixel
+        // position the snapped SXY value was truncated from.
+        self.push_sxy(sx, sy, x0 as f32 / 65536.0, y0 as f32 / 65536.0);
         // depth cue
         if depth {
             let m0 = n * self.dqa() + self.dqb();
@@ -450,7 +457,7 @@ impl Gte {
         let lm = (op >> 10) & 1 != 0;
         let cycles = match op & 0x3F {
             0x01 => {
-                self.rtps(0, sf, true);
+                self.rtps(0, sf, lm, true);
                 15
             }
             0x06 => {
@@ -476,7 +483,7 @@ impl Gte {
                 for i in 0..3 {
                     let m = self.a(i, p[i]) >> sh;
                     self.set_mac(i, m);
-                    let iv = self.lim_ir(i + 1, m, lm);
+                    let iv = self.lim_ir(i + 1, m as i32 as i64, lm);
                     self.set_ir(i + 1, iv);
                 }
                 6
@@ -521,12 +528,12 @@ impl Gte {
                         let mac = acc >> sh;
                         self.set_mac(i, mac);
                         // sat check as if lm=0, result discarded
-                        self.lim_ir(i + 1, mac, false);
+                        self.lim_ir(i + 1, mac as i32 as i64, false);
                         let mut acc2 = self.a(i, m[i * 3 + 1] * v[1]);
                         acc2 = self.a(i, acc2 + m[i * 3 + 2] * v[2]);
                         let mac2 = acc2 >> sh;
                         self.set_mac(i, mac2);
-                        let iv = self.lim_ir(i + 1, mac2, lm);
+                        let iv = self.lim_ir(i + 1, mac2 as i32 as i64, lm);
                         self.set_ir(i + 1, iv);
                     }
                 } else {
@@ -582,16 +589,16 @@ impl Gte {
                 11
             }
             0x1E => {
-                // NCS
+                // NCS: no final SAR — stage2 MAC is pushed as-is
                 self.nc_light(0, sf, lm);
-                self.sar_push(sf, lm);
+                self.push_color(lm);
                 14
             }
             0x20 => {
                 // NCT
                 for vi in 0..3 {
                     self.nc_light(vi, sf, lm);
-                    self.sar_push(sf, lm);
+                    self.push_color(lm);
                 }
                 30
             }
@@ -644,9 +651,9 @@ impl Gte {
             }
             0x30 => {
                 // RTPT: V0,V1,V2 — depth cue only on the last
-                self.rtps(0, sf, false);
-                self.rtps(1, sf, false);
-                self.rtps(2, sf, true);
+                self.rtps(0, sf, lm, false);
+                self.rtps(1, sf, lm, false);
+                self.rtps(2, sf, lm, true);
                 23
             }
             0x3D => {
@@ -704,8 +711,8 @@ impl Gte {
             8..=11 => (self.data[(r & 31) as usize] & 0xFFFF) as u16 as i16 as i32 as u32,
             // SXYP mirrors SXY2
             15 => self.data[14],
-            // SZn read zero-extended
-            16..=19 => self.data[(r & 31) as usize] & 0xFFFF,
+            // OTZ/SZn read zero-extended (16-bit unsigned regs)
+            7 | 16..=19 => self.data[(r & 31) as usize] & 0xFFFF,
             // MAC0-3: low 32 bits of the shadow accumulators
             24..=27 => self.mac[(r & 31) as usize - 24] as i32 as u32,
             // IRGB/ORGB: both read IR1-3 collapsed to 5:5:5
@@ -787,5 +794,26 @@ impl Gte {
         } else {
             self.ctrl[(r & 31) as usize] = v;
         }
+    }
+}
+
+impl Gte {
+    pub(crate) fn save_state(&self, w: &mut crate::state::W) {
+        w.u32s(&self.data);
+        w.u32s(&self.ctrl);
+        for m in self.mac {
+            w.i64(m);
+        }
+        w.u32(self.flag);
+    }
+
+    pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
+        r.u32s(&mut self.data);
+        r.u32s(&mut self.ctrl);
+        for m in &mut self.mac {
+            *m = r.i64();
+        }
+        self.flag = r.u32();
+        self.sxy_precise.clear();
     }
 }

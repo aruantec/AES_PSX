@@ -26,6 +26,12 @@ pub fn msf_to_lba(m: u32, s: u32, f: u32) -> u32 {
 pub struct Track {
     /// Absolute disc LBA of the INDEX 01 position.
     pub index_lba: u32,
+    /// Absolute disc LBA of the track's physical start — its INDEX 00
+    /// (pregap) position, or `index_lba` when the cue declares none.
+    /// This is the boundary that matters for "which track is the head
+    /// in": a seek into the pregap is already inside the track, and
+    /// CD-DA autopause must not trip until the NEXT track's start.
+    pub index0_lba: u32,
     pub bin_path: PathBuf,
     /// Absolute disc LBA of this file's sector 0. Sector `lba` lives
     /// at file offset `(lba - file_lba_start) * sector_size`.
@@ -47,8 +53,17 @@ pub struct Disc {
 }
 
 impl Disc {
-    /// Load a `.cue` (or bare `.bin` treated as one MODE2 track).
+    /// Load a `.cue` (or bare `.bin` treated as one MODE2 track), or a
+    /// CloneCD image (`.img`/`.ccd`, see `load_clonecd`).
     pub fn load(cue_path: &Path) -> std::io::Result<Self> {
+        let ext = cue_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "img" || ext == "ccd" {
+            return Self::load_clonecd(cue_path);
+        }
         if cue_path
             .extension()
             .map(|e| e.eq_ignore_ascii_case("bin"))
@@ -58,6 +73,7 @@ impl Disc {
             return Ok(Self {
                 tracks: vec![Track {
                     index_lba: 0,
+                    index0_lba: 0,
                     bin_path: cue_path.to_path_buf(),
                     file_lba_start: 0,
                     sector_size: SECTOR_RAW,
@@ -73,6 +89,7 @@ impl Disc {
         // Pass 1: collect raw records — INDEX values are file-relative.
         struct Raw {
             file: PathBuf,
+            idx0_rel: u32,
             idx1_rel: u32,
             fmt: usize,
             audio: bool,
@@ -81,16 +98,20 @@ impl Disc {
         let dir = cue_path.parent().unwrap_or(Path::new("."));
         let mut raw: Vec<Raw> = Vec::new();
         let mut cur_file: Option<PathBuf> = None;
-        // in-progress track: (audio, fmt, index01-rel); u32::MAX = no index yet
-        let mut pending: Option<(bool, usize, u32)> = None;
+        // in-progress track: (audio, fmt, index00-rel, index01-rel);
+        // u32::MAX = that index hasn't been seen yet.
+        let mut pending: Option<(bool, usize, u32, u32)> = None;
 
         macro_rules! finish {
             () => {
-                if let (Some(bp), Some((au, fmt, idx))) = (cur_file.clone(), pending.take()) {
-                    if idx != u32::MAX {
+                if let (Some(bp), Some((au, fmt, idx0, idx1))) =
+                    (cur_file.clone(), pending.take())
+                {
+                    if idx1 != u32::MAX {
                         raw.push(Raw {
                             file: bp,
-                            idx1_rel: idx,
+                            idx0_rel: idx0,
+                            idx1_rel: idx1,
                             fmt,
                             audio: au,
                         });
@@ -115,11 +136,13 @@ impl Disc {
                 } else {
                     SECTOR_RAW
                 };
-                pending = Some((audio, fmt, u32::MAX));
-            } else if up.starts_with("INDEX 01") {
-                if let (Some(msf), Some((_, _, idx))) = (l.rsplit(' ').next(), pending.as_mut()) {
+                pending = Some((audio, fmt, u32::MAX, u32::MAX));
+            } else if up.starts_with("INDEX 00") || up.starts_with("INDEX 01") {
+                let is_01 = up.starts_with("INDEX 01");
+                if let (Some(msf), Some((_, _, i0, i1))) = (l.rsplit(' ').next(), pending.as_mut())
+                {
                     if let Some(v) = parse_msf(msf) {
-                        *idx = v;
+                        *(if is_01 { i1 } else { i0 }) = v;
                     }
                 }
             }
@@ -161,6 +184,13 @@ impl Disc {
         for (i, t) in raw.iter().enumerate() {
             tracks.push(Track {
                 index_lba: cum[file_of[i]] + t.idx1_rel,
+                // No INDEX 00 → the track starts at INDEX 01.
+                index0_lba: cum[file_of[i]]
+                    + if t.idx0_rel == u32::MAX {
+                        t.idx1_rel
+                    } else {
+                        t.idx0_rel
+                    },
                 bin_path: t.file.clone(),
                 file_lba_start: cum[file_of[i]],
                 sector_size: t.fmt,
@@ -171,6 +201,54 @@ impl Disc {
             tracks,
             files: fvec,
             file_of,
+            sector_reads: 0,
+            sector_io_ns: 0,
+        })
+    }
+
+    /// CloneCD image: `.img` holds the main channel as raw 2352-byte
+    /// sectors from LBA 0, `.ccd` the track table (`[TRACK n]` with
+    /// `MODE=` 0 audio / 1-2 data and `INDEX 0/1=` absolute LBAs); the
+    /// `.sub` subchannel is not needed. Either file may be passed. An
+    /// `.img` with no `.ccd` loads as one data track, its sector size
+    /// inferred from the file length (2352 raw, else 2048 ISO-style).
+    fn load_clonecd(path: &Path) -> std::io::Result<Self> {
+        let img = path.with_extension("img");
+        let f = File::open(&img)?;
+        let len = f.metadata()?.len();
+        let sector_size = if len % SECTOR_RAW as u64 != 0 && len % 2048 == 0 {
+            2048
+        } else {
+            SECTOR_RAW
+        };
+        let mut tracks: Vec<Track> = std::fs::read_to_string(path.with_extension("ccd"))
+            .map(|t| parse_ccd_tracks(&t))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(audio, idx0, idx1)| Track {
+                index_lba: idx1,
+                index0_lba: idx0.unwrap_or(idx1),
+                bin_path: img.clone(),
+                file_lba_start: 0,
+                sector_size,
+                audio,
+            })
+            .collect();
+        if tracks.is_empty() {
+            tracks.push(Track {
+                index_lba: 0,
+                index0_lba: 0,
+                bin_path: img.clone(),
+                file_lba_start: 0,
+                sector_size,
+                audio: false,
+            });
+        }
+        let n = tracks.len();
+        Ok(Self {
+            tracks,
+            files: vec![f],
+            file_of: vec![0; n],
             sector_reads: 0,
             sector_io_ns: 0,
         })
@@ -187,12 +265,15 @@ impl Disc {
         }
     }
 
-    /// Whether `lba` lies inside an audio track.
+    /// Whether `lba` lies inside an audio track. Track boundaries are
+    /// INDEX 00 (physical start) — head positions inside a pregap
+    /// belong to the upcoming track, and single-file cues share one
+    /// `file_lba_start` so it can't be the discriminator.
     pub fn is_audio(&self, lba: u32) -> bool {
         self.tracks
             .iter()
             .rev()
-            .find(|t| lba >= t.file_lba_start.min(t.index_lba))
+            .find(|t| lba >= t.index0_lba)
             .map(|t| t.audio)
             .unwrap_or(false)
     }
@@ -294,4 +375,64 @@ fn parse_msf(s: &str) -> Option<u32> {
     let sec: u32 = it.next()?.parse().ok()?;
     let f: u32 = it.next()?.parse().ok()?;
     Some(msf_to_lba(m, sec, f))
+}
+
+/// `[TRACK n]` sections of a CloneCD `.ccd`, in track order, as
+/// `(audio, INDEX 0 lba, INDEX 1 lba)`. Sections without INDEX 1 are
+/// skipped.
+fn parse_ccd_tracks(text: &str) -> Vec<(bool, Option<u32>, u32)> {
+    let mut out: Vec<(u32, bool, Option<u32>, Option<u32>)> = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        let up = l.to_ascii_uppercase();
+        if let Some(rest) = up.strip_prefix("[TRACK ") {
+            let n = rest.trim_end_matches(']').trim().parse().unwrap_or(0);
+            out.push((n, false, None, None));
+            continue;
+        }
+        if l.starts_with('[') {
+            // Any other section ends the current track's key run.
+            out.push((u32::MAX, false, None, None));
+            continue;
+        }
+        let Some(cur) = out.last_mut().filter(|t| t.0 != u32::MAX) else {
+            continue;
+        };
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim().to_ascii_uppercase(), v.trim());
+        match k.as_str() {
+            "MODE" => cur.1 = v == "0",
+            "INDEX 0" => cur.2 = v.parse().ok(),
+            "INDEX 1" => cur.3 = v.parse().ok(),
+            _ => {}
+        }
+    }
+    let mut tracks: Vec<_> = out
+        .into_iter()
+        .filter(|t| t.0 != u32::MAX)
+        .filter_map(|(n, audio, i0, i1)| Some((n, audio, i0, i1?)))
+        .collect();
+    tracks.sort_by_key(|t| t.0);
+    tracks.into_iter().map(|(_, a, i0, i1)| (a, i0, i1)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ccd_tracks;
+
+    /// Parasite Eve ships as CloneCD (.ccd/.img/.sub); the track table
+    /// comes from `[TRACK n]` sections, other sections are ignored.
+    #[test]
+    fn ccd_track_table_parses_data_and_audio_tracks() {
+        let ccd = "[CloneCD]\nVersion=3\n[Entry 0]\nPoint=0xa0\nPLBA=6750\n\
+                   [TRACK 1]\nMODE=2\nINDEX 1=0\n\
+                   [TRACK 2]\nMODE=0\nINDEX 0=200000\nINDEX 1=200150\n";
+        assert_eq!(
+            parse_ccd_tracks(ccd),
+            vec![(false, None, 0), (true, Some(200000), 200150)]
+        );
+        assert!(parse_ccd_tracks("[CloneCD]\nVersion=3\n").is_empty());
+    }
 }
