@@ -1,4 +1,5 @@
-//! CD image layer — cue+bin, raw 2352 or 2048-byte data tracks.
+//! CD image layer — cue+bin, raw 2352 or 2048-byte data tracks,
+//! CloneCD images, and PS1 `EBOOT.PBP` packages (see `pbp`).
 //!
 //! Keeps file handles open and reads sectors lazily; hashing covers
 //! the TOC plus a sampling of data sectors, which is cheap enough to
@@ -50,6 +51,9 @@ pub struct Disc {
     /// Diagnostics: sectors read and cumulative time spent in file IO.
     pub sector_reads: u64,
     pub sector_io_ns: u64,
+    /// Set for `.pbp` packages: sectors come from its block store
+    /// instead of `files`.
+    pbp: Option<crate::pbp::Pbp>,
 }
 
 impl Disc {
@@ -63,6 +67,9 @@ impl Disc {
             .to_ascii_lowercase();
         if ext == "img" || ext == "ccd" {
             return Self::load_clonecd(cue_path);
+        }
+        if ext == "pbp" {
+            return Self::load_pbp(cue_path, 0);
         }
         if cue_path
             .extension()
@@ -83,6 +90,7 @@ impl Disc {
                 file_of: vec![0],
                 sector_reads: 0,
                 sector_io_ns: 0,
+                pbp: None,
             });
         }
 
@@ -203,6 +211,7 @@ impl Disc {
             file_of,
             sector_reads: 0,
             sector_io_ns: 0,
+            pbp: None,
         })
     }
 
@@ -251,11 +260,47 @@ impl Disc {
             file_of: vec![0; n],
             sector_reads: 0,
             sector_io_ns: 0,
+            pbp: None,
         })
+    }
+
+    /// PS1 `EBOOT.PBP`: disc `disc` (0-based) of the package. Tracks
+    /// come from the image's TOC; every sector is raw 2352 bytes.
+    pub fn load_pbp(path: &Path, disc: usize) -> std::io::Result<Self> {
+        let img = crate::pbp::Pbp::open(path, disc)?;
+        let tracks: Vec<Track> = img
+            .tracks
+            .iter()
+            .map(|t| Track {
+                index_lba: t.lba,
+                index0_lba: t.lba,
+                bin_path: path.to_path_buf(),
+                file_lba_start: 0,
+                sector_size: SECTOR_RAW,
+                audio: t.audio,
+            })
+            .collect();
+        let n = tracks.len();
+        Ok(Self {
+            tracks,
+            files: vec![File::open(path)?],
+            file_of: vec![0; n],
+            sector_reads: 0,
+            sector_io_ns: 0,
+            pbp: Some(img),
+        })
+    }
+
+    /// Discs in a `.pbp` package (1 for anything else).
+    pub fn pbp_disc_count(path: &Path) -> usize {
+        crate::pbp::Pbp::disc_count(path).unwrap_or(1)
     }
 
     /// Total sectors on the disc (end of the last file).
     pub fn total_sectors(&self) -> u32 {
+        if let Some(p) = &self.pbp {
+            return p.sectors;
+        }
         match (self.tracks.last(), self.file_of.last()) {
             (Some(t), Some(&fi)) => {
                 let len = self.files[fi].metadata().map(|m| m.len()).unwrap_or(0);
@@ -282,6 +327,13 @@ impl Disc {
     /// chosen by file coverage (`file_lba_start`), not INDEX 01, so
     /// pregap sectors read correctly.
     pub fn read_sector_raw(&mut self, lba: u32) -> Option<[u8; SECTOR_RAW]> {
+        if let Some(p) = self.pbp.as_mut() {
+            self.sector_reads += 1;
+            let t = std::time::Instant::now();
+            let s = p.read_sector(lba);
+            self.sector_io_ns += t.elapsed().as_nanos() as u64;
+            return s;
+        }
         let (track, fi) = self
             .tracks
             .iter()
@@ -353,7 +405,15 @@ impl Disc {
             );
         }
         // total sectors from last track's file length
-        if let (Some(t), Some(fi)) = (self.tracks.last(), self.file_of.last()) {
+        if self.pbp.is_some() {
+            let end = self.total_sectors();
+            h.update(end.to_le_bytes());
+            for off in [0u32, end / 4, end / 2, end * 3 / 4, end.saturating_sub(1)] {
+                if let Some(sec) = self.read_sector_raw(off) {
+                    h.update(sec);
+                }
+            }
+        } else if let (Some(t), Some(fi)) = (self.tracks.last(), self.file_of.last()) {
             let meta_len = self.files[*fi].metadata()?.len() as u64;
             let last_sectors = (meta_len / t.sector_size as u64) as u32;
             h.update(last_sectors.to_le_bytes());
@@ -420,7 +480,24 @@ fn parse_ccd_tracks(text: &str) -> Vec<(bool, Option<u32>, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ccd_tracks;
+    use super::{parse_ccd_tracks, Disc};
+
+    /// `.pbp` loads through `Disc::load`: TOC tracks, sector reads and
+    /// the length all come from the package.
+    #[test]
+    fn pbp_loads_through_disc() {
+        let p = std::env::temp_dir().join(format!("aruanpsx_disc_{}.pbp", std::process::id()));
+        std::fs::write(&p, crate::pbp::tests::build(40, false)).unwrap();
+        let mut d = Disc::load(&p).unwrap();
+        assert_eq!(d.total_sectors(), 40);
+        assert_eq!(d.tracks.len(), 2);
+        assert!(!d.is_audio(0) && d.is_audio(25));
+        assert_eq!(d.read_sector_raw(18).unwrap().to_vec(), crate::pbp::tests::sector(18));
+        let data = d.read_sector_data(5).unwrap();
+        assert_eq!(&data[0..4], &5u32.to_le_bytes());
+        assert!(d.identity_hash().is_ok());
+        let _ = std::fs::remove_file(p);
+    }
 
     /// Parasite Eve ships as CloneCD (.ccd/.img/.sub); the track table
     /// comes from `[TRACK n]` sections, other sections are ignored.

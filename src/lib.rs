@@ -20,6 +20,7 @@ pub mod gte;
 pub mod irq;
 pub mod iso;
 pub mod mdec;
+pub mod pbp;
 pub mod sio;
 pub mod snapshot;
 pub mod spu;
