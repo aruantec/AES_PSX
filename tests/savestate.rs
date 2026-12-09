@@ -57,6 +57,8 @@ fn restore_then_run_matches_straight_run() {
     // Deep enough into the game that CD streaming, SPU voices, DMA,
     // timers and GPU transfers are all mid-flight.
     run(&mut emu, 1500);
+    let mut shown = Vec::new();
+    emu.framebuffer(&mut shown);
     let state = emu.save_state();
 
     let a_audio = run(&mut emu, 120);
@@ -64,6 +66,10 @@ fn restore_then_run_matches_straight_run() {
 
     // Same emulator, restored in place.
     emu.load_state(&state).expect("load into the same machine");
+    // The state carries the picture on screen when it was saved.
+    let mut fb = Vec::new();
+    emu.framebuffer(&mut fb);
+    assert!(fb == shown, "a load shows the saved frame");
     let b_audio = run(&mut emu, 120);
     let b = digest(&mut emu, &b_audio);
     assert!(a.0 == b.0, "machine state diverged after in-place restore");
@@ -73,6 +79,9 @@ fn restore_then_run_matches_straight_run() {
     // A brand-new emulator restored from the same bytes.
     let mut fresh = machine(&bios, &game);
     fresh.load_state(&state).expect("load into a fresh machine");
+    let mut fb = Vec::new();
+    fresh.framebuffer(&mut fb);
+    assert!(fb == shown, "a fresh load shows the saved frame");
     let c_audio = run(&mut fresh, 120);
     let c = digest(&mut fresh, &c_audio);
     assert!(a.0 == c.0, "machine state diverged after fresh restore");
