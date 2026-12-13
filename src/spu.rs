@@ -397,13 +397,16 @@ impl Spu {
     }
 
     fn tick_sample(&mut self, cd: &mut CdAudio) {
-        if self.kon_pending != 0 {
-            let m = std::mem::take(&mut self.kon_pending);
-            self.key_on(m);
-        }
+        // Release old notes before starting new ones. A voice reused
+        // within one 44.1 kHz tick must attack even when both bits are
+        // set (Dino Crisis 2 reuses the upper voices for short effects).
         if self.koff_pending != 0 {
             let m = std::mem::take(&mut self.koff_pending);
             self.key_off(m);
+        }
+        if self.kon_pending != 0 {
+            let m = std::mem::take(&mut self.kon_pending);
+            self.key_on(m);
         }
         self.noise_tick();
         let eon = self.regs[0xCC] as u32 | (self.regs[0xCD] as u32) << 16;
@@ -841,6 +844,26 @@ impl Spu {
 #[cfg(test)]
 mod tests {
     use super::Ramp;
+
+    #[test]
+    fn retrigger_on_the_same_sample_restarts_the_voice() {
+        let mut spu = super::Spu::new();
+        let mut cd = crate::cdrom::CdRom::new();
+        // Voice 16, as used for short effects. Releasing another
+        // voice in this tick still needs to take effect.
+        for voice in [16, 17] {
+            spu.write16(voice * 16 + 4, 0x800);
+            spu.write16(voice * 16 + 8, 0x80ff);
+            spu.write16(voice * 16 + 10, 0x1fc0);
+        }
+        spu.write16(0x18a, 3);
+        spu.tick_sample(&mut cd.audio);
+        spu.write16(0x18e, 3);
+        spu.write16(0x18a, 1);
+        spu.tick_sample(&mut cd.audio);
+        assert!(spu.voices[16].level > 0);
+        assert_eq!(spu.voices[17].level, 0);
+    }
 
     /// An exponential release must reach exactly 0. Truncating division
     /// zeroed the step at low levels, leaving voices parked at a tiny
