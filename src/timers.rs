@@ -138,6 +138,14 @@ impl Timers {
         (self.t[i].mode >> 8) & 3
     }
 
+    // With no enabled timer IRQ, running a group of CPU instructions
+    // cannot miss a counter interrupt. Dot-clock reads need precise edges.
+    pub(crate) fn can_batch(&self) -> bool {
+        self.src(0) & 1 == 0 && self.t[0].mode & 0x30 == 0
+            && (self.src(1) & 1 != 0 || self.t[1].mode & 0x30 == 0)
+            && self.t[2].mode & 0x30 == 0
+    }
+
     /// Advance sysclk-driven counters.
     pub fn tick(&mut self, cycles: u32) {
         if self.src(0) & 1 == 0 {

@@ -38,7 +38,24 @@ enum W {
     Wd,
 }
 
+/// Optional memory-mapped hardware on PSX-derived arcade boards.
+pub trait Expansion: Send + Sync {
+    fn take_reset(&mut self) -> bool { false }
+    fn synchronous_dma(&self) -> bool { false }
+    /// Advance the cabinet sound board even when host output is muted.
+    fn finish_frame(&mut self) {}
+    fn take_audio(&mut self) -> Vec<i16> { Vec::new() }
+    fn dma_read(&mut self) -> u32;
+    fn dma_into(&mut self, dst: &mut [u8]);
+    fn snapshot(&self) -> Vec<u8>;
+    fn restore(&mut self, state: &[u8]);
+    fn set_inputs(&mut self, player: u16, system: u8);
+    fn read(&mut self, address: u32, bytes: usize) -> u32;
+    fn write(&mut self, address: u32, bytes: usize, value: u32);
+}
+
 pub struct Bus {
+    pub expansion: Option<Box<dyn Expansion>>,
     pub ram: Vec<u8>,
     pub scratch: [u8; SCRATCH_SIZE],
     pub bios: Vec<u8>,
@@ -62,6 +79,9 @@ pub struct Bus {
     pub cache_isolated: bool,
     /// Access-time penalty accumulated by the current instruction.
     pub stall: u32,
+    pub(crate) deferred_ticks: u32,
+    pub(crate) io_access: bool,
+    pub(crate) timing_write: Option<(u32,u32)>,
     /// I-cache tags (timing model): 256 lines x 16 bytes.
     icache_tag: Vec<u32>,
 }
@@ -77,6 +97,7 @@ impl Bus {
         let mut cdrom = CdRom::new();
         cdrom.region = bios_region(&bios);
         Self {
+            expansion: None,
             ram: vec![0; RAM_SIZE],
             scratch: [0; SCRATCH_SIZE],
             bios,
@@ -96,6 +117,9 @@ impl Bus {
             tty: String::new(),
             cache_isolated: false,
             stall: 0,
+            deferred_ticks: 0,
+            io_access: false,
+            timing_write: None,
             icache_tag: vec![0; 256],
         }
     }
@@ -122,6 +146,7 @@ impl Bus {
     #[inline]
     fn fetch_cost(&mut self, vaddr: u32, p: u32) {
         let cached = vaddr < 0xA000_0000 && self.cache_control & (1 << 11) != 0;
+        if self.expansion.is_some() && p >= 0x1FC0_0000 { return; }
         if !cached || p >= 0x1F00_0000 {
             self.stall += Self::read_cost(p);
             return;
@@ -142,7 +167,7 @@ impl Bus {
         self.fetch_cost(vaddr, p);
         match p {
             _ if p < 0x0080_0000 => {
-                let i = (p & 0x1F_FFFC) as usize;
+                let i = (p as usize & (self.ram.len()-1)) & !3;
                 u32::from_le_bytes(self.ram[i..i + 4].try_into().unwrap())
             }
             0x1FC0_0000..=0x1FC7_FFFF => {
@@ -220,9 +245,10 @@ impl Bus {
 
     fn read(&mut self, p: u32, w: W) -> u32 {
         match p {
-            _ if p < 0x0080_0000 => Self::mem_read(&self.ram, (p & 0x1F_FFFF) as usize, w),
+            _ if p < 0x0080_0000 => Self::mem_read(&self.ram, (p as usize) & (self.ram.len()-1), w),
             0x1F80_0000..=0x1F80_03FF => Self::mem_read(&self.scratch, (p & 0x3FF) as usize, w),
-            0x1FC0_0000..=0x1FC7_FFFF => Self::mem_read(&self.bios, (p & 0x7_FFFF) as usize, w),
+            0x1FC0_0000..=0x1FFF_FFFF if p - 0x1FC0_0000 < self.bios.len() as u32 => Self::mem_read(&self.bios, (p & 0x3F_FFFF) as usize, w),
+            0x1F00_0000..=0x1F7F_FFFF | 0x1FA0_0000..=0x1FBF_FFFF if self.expansion.is_some() => self.expansion.as_mut().unwrap().read(p, 1 << (w as usize)),
             0x1F80_1000..=0x1F80_2FFF => self.io_read(p, w),
             0xFFFE_0130 => self.cache_control,
             _ => match w {
@@ -235,11 +261,12 @@ impl Bus {
 
     fn write(&mut self, p: u32, v: u32, w: W) {
         match p {
-            _ if p < 0x0080_0000 => Self::mem_write(&mut self.ram, (p & 0x1F_FFFF) as usize, v, w),
+            _ if p < 0x0080_0000 => { let offset = p as usize & (self.ram.len()-1); Self::mem_write(&mut self.ram, offset, v, w) }
             0x1F80_0000..=0x1F80_03FF => {
                 Self::mem_write(&mut self.scratch, (p & 0x3FF) as usize, v, w)
             }
             0x1F80_1000..=0x1F80_2FFF => self.io_write(p, v, w),
+            0x1F00_0000..=0x1F7F_FFFF | 0x1FA0_0000..=0x1FBF_FFFF if self.expansion.is_some() => self.expansion.as_mut().unwrap().write(p, 1 << (w as usize), v),
             0xFFFE_0130 => self.cache_control = v,
             _ => {}
         }
@@ -247,7 +274,15 @@ impl Bus {
 
     /// Value of the 32-bit-aligned register containing `p` for
     /// side-effect-free register blocks.
+    fn sync_io(&mut self) {
+        self.io_access = true;
+        if self.deferred_ticks != 0 {
+            self.timers.tick(std::mem::take(&mut self.deferred_ticks));
+        }
+    }
+
     fn io_read(&mut self, p: u32, w: W) -> u32 {
+        self.sync_io();
         let sh = (p & 3) * 8;
         let narrow = |v: u32| -> u32 {
             match w {
@@ -310,6 +345,14 @@ impl Bus {
     }
 
     fn io_write(&mut self, p: u32, v: u32, w: W) {
+        // Finish earlier dots at the old divider before changing GP1 or
+        // a timer clock source. These ports ignore the write width.
+        if self.deferred_ticks != 0 && matches!(p, 0x1F80_1814 | 0x1F80_1100..=0x1F80_112F) {
+            self.sync_io();
+            self.timing_write = Some((p, v));
+            return;
+        }
+        self.sync_io();
         // merge a narrow write into a side-effect-free 32-bit register
         let merge = |old: u32| -> u32 {
             let sh = (p & 3) * 8;
@@ -348,7 +391,12 @@ impl Bus {
                 if a == 0x1F80_10F4 {
                     old &= !0xFF00_0000; // never re-ack flags via merge
                 }
-                self.dma.write32(a, merge(old));
+                let mut value = merge(old);
+                // Arcade cartridge DMA uses the external request line.
+                if a == 0x1F80_10D8 && self.expansion.is_some() && value & (1 << 24) != 0 {
+                    value |= 1 << 28;
+                }
+                self.dma.write32(a, value);
             }
             0x1F80_1100..=0x1F80_112F => {
                 if p & 3 == 0 {
@@ -414,6 +462,9 @@ impl Bus {
         w.bool(self.cache_isolated);
         w.u32(self.stall);
         w.u32s(&self.icache_tag);
+        if let Some(board) = &self.expansion {
+            w.blob(&board.snapshot());
+        }
     }
 
     pub(crate) fn load_state(&mut self, r: &mut crate::state::R) {
@@ -435,5 +486,8 @@ impl Bus {
         self.cache_isolated = r.bool();
         self.stall = r.u32();
         r.u32s(&mut self.icache_tag);
+        if let Some(board) = &mut self.expansion {
+            board.restore(&r.blob());
+        }
     }
 }

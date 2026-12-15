@@ -93,6 +93,7 @@ pub struct Emulator {
     pub bus: Bus,
     cycles: u64,
     video: Video,
+    arcade_fast_cpu: bool,
     frame_done: bool,
     frames: u64,
     cd_line: bool,
@@ -109,6 +110,7 @@ impl Emulator {
             bus: Bus::new(bios),
             cycles: 0,
             video: Video::new(),
+            arcade_fast_cpu: false,
             frame_done: false,
             frames: 0,
             cd_line: false,
@@ -116,6 +118,12 @@ impl Emulator {
             fast_exe: None,
             dynarec: dynarec::Dynarec::default(),
         }
+    }
+
+    /// Configure at board boot. The clock domain belongs to the machine,
+    /// independent of the CPU registers and video phase restored from a state.
+    pub fn enable_arcade_fast_cpu(&mut self) {
+        self.arcade_fast_cpu = true;
     }
 
     /// Enable or disable native ALU translations; unsupported operations
@@ -240,7 +248,10 @@ impl Emulator {
     /// Drain the SPU's mixed stereo output (s16 L/R interleaved at
     /// 44.1 kHz).
     pub fn take_audio(&mut self) -> Vec<i16> {
-        self.bus.spu.take_audio()
+        match self.bus.expansion.as_mut() {
+            Some(board) => board.take_audio(),
+            None => self.bus.spu.take_audio(),
+        }
     }
 
     /// Bytes received on the debug TTY (SIO1/DUART + BIOS putchar).
@@ -275,13 +286,23 @@ impl Emulator {
     /// Run until the next vblank.
     pub fn run_frame(&mut self) -> bool {
         self.frame_done = false;
-        if self.dynarec.enabled() {
+        if self.bus.expansion.is_some() && !self.dynarec.enabled() {
+            while !self.frame_done {
+                self.arcade_batch();
+            }
+        } else if self.dynarec.enabled() {
             while !self.frame_done {
                 self.step_inner::<true>();
             }
         } else {
             while !self.frame_done {
                 self.step_inner::<false>();
+            }
+        }
+        if let Some(board) = &mut self.bus.expansion {
+            board.finish_frame();
+            if board.take_reset() {
+                self.cpu = Cpu::new();
             }
         }
         true
@@ -329,25 +350,68 @@ impl Emulator {
         self.advance(n);
     }
 
+    // Bound a burst by the next blanking edge or serial event. Leave
+    // DMA and interrupting counters on the instruction-accurate path.
+    fn arcade_batch(&mut self) {
+        let edge: u32 = if !self.video.hblank { 2560 } else { 3406 };
+        let limit = (edge.saturating_sub(self.video.line_pos) / 2)
+            .min(self.bus.sio.next_event.saturating_sub(self.cycles).min(256) as u32);
+        if limit < 2 || self.bus.dma.busy() || !self.bus.timers.can_batch() {
+            self.step_inner::<false>();
+            return;
+        }
+        let mut elapsed = 0;
+        self.bus.io_access = false;
+        loop {
+            self.bus.now = self.cycles;
+            let n = self.cpu.step(&mut self.bus);
+            elapsed += n;
+            self.cycles += u64::from(n);
+            self.bus.deferred_ticks += n;
+            if elapsed >= limit || self.bus.io_access || !self.cpu.tty.is_empty() {
+                self.bus.tty.push_str(&self.cpu.tty);
+                self.cpu.tty.clear();
+                break;
+            }
+        }
+        if let Some((addr, value)) = self.bus.timing_write.take() {
+            let last = std::mem::take(&mut self.bus.deferred_ticks);
+            self.video_tick(elapsed - last);
+            self.bus.store32(addr, value);
+            self.advance(last);
+            return;
+        }
+        self.bus.timers.tick(std::mem::take(&mut self.bus.deferred_ticks));
+        self.advance_devices(elapsed);
+    }
+
     fn advance(&mut self, n: u32) {
+        self.bus.timers.tick(n);
+        self.advance_devices(n);
+    }
+
+    fn advance_devices(&mut self, n: u32) {
         let now = self.cycles;
         self.bus.now = now;
-        self.bus.timers.tick(n);
         self.video_tick(n);
 
         let b = &mut self.bus;
-        b.cdrom.tick(now);
-        if b.cdrom.irq_line && !self.cd_line {
-            b.irq.raise(irq::CDROM);
-        }
-        self.cd_line = b.cdrom.irq_line;
+        // Arcade boards supply their own storage, controls and sound hardware.
+        if b.expansion.is_none() {
+            b.cdrom.tick(now);
+            if b.cdrom.irq_line && !self.cd_line {
+                b.irq.raise(irq::CDROM);
+            }
+            self.cd_line = b.cdrom.irq_line;
 
-        b.spu.tick(n, &mut b.cdrom.audio);
-        if b.spu.pending_irq {
-            b.spu.pending_irq = false;
-            b.irq.raise(irq::SPU);
+            b.spu.tick(n, &mut b.cdrom.audio);
+            if b.spu.pending_irq {
+                b.spu.pending_irq = false;
+                b.irq.raise(irq::SPU);
+            }
         }
 
+        // The on-chip serial shifter also runs with an arcade expansion.
         b.sio.tick(now);
         if b.sio.pending_irq {
             b.sio.pending_irq = false;
@@ -387,8 +451,16 @@ impl Emulator {
             (clocks, 3406, 314)
         } else {
             let scaled = v.frac + n as u64 * 715_909;
-            let clocks = (scaled / 451_584) as u32;
-            v.frac = scaled % 451_584;
+            // System 12 has a faster CPU relative to the same scanout.
+            // Approximate its budget at 10/7 of the console clock. Keep
+            // the timer, DMA and CPU on one timeline, audio on vblank.
+            let (clocks, remainder) = if self.arcade_fast_cpu {
+                (scaled / 645_120, scaled % 645_120)
+            } else {
+                (scaled / 451_584, scaled % 451_584)
+            };
+            let clocks = clocks as u32;
+            v.frac = remainder;
             (clocks, 3413, 263)
         };
 
@@ -484,7 +556,10 @@ impl Emulator {
                 continue;
             }
             if let Some(cost) = self.dma_channel(ch) {
-                let at = self.cycles + cost as u64;
+                // Some external controllers rearm PIO as soon as the copy
+                // finishes. A synthetic busy period would drop the next request.
+                let immediate = ch == 5 && self.bus.expansion.as_ref().is_some_and(|b| b.synchronous_dma());
+                let at = if immediate { self.cycles } else { self.cycles + cost as u64 };
                 self.bus.dma.started(ch, at);
             }
         }
@@ -496,17 +571,18 @@ impl Emulator {
         let c = self.bus.dma.ch[ch];
         let b = &mut self.bus;
         let step = c.step();
+        let ram_mask = b.ram.len() as u32 - 1;
         if c.mode() == dma::Mode::LinkedList {
             if ch != 2 {
                 return Some(1);
             }
-            let mut a = c.madr & 0x1F_FFFC;
+            let mut a = c.madr & (ram_mask & !3);
             let mut cost = 0u32;
             for _ in 0..0x10_0000 {
                 let hdr = u32::from_le_bytes(b.ram[a as usize..a as usize + 4].try_into().unwrap());
                 let count = hdr >> 24;
                 for i in 0..count {
-                    let p = ((a + 4 + i * 4) & 0x1F_FFFC) as usize;
+                    let p = ((a + 4 + i * 4) & (ram_mask & !3)) as usize;
                     let w = u32::from_le_bytes(b.ram[p..p + 4].try_into().unwrap());
                     b.gpu.gp0(w);
                 }
@@ -514,12 +590,13 @@ impl Emulator {
                 if hdr & 0x80_0000 != 0 {
                     break;
                 }
-                a = hdr & 0x1F_FFFC;
+                a = hdr & (ram_mask & !3);
             }
             b.dma.ch[ch].madr = 0xFF_FFFF;
             return Some(cost);
         }
         let words = b.dma.word_count(ch);
+
         if ch == 1 {
             // MDEC-out: the transfer proceeds only while the MDEC has
             // decoded output. A channel enabled with an idle MDEC has no
@@ -533,16 +610,28 @@ impl Emulator {
                 return None;
             }
         }
-        let mut a = c.madr & 0x1F_FFFC;
+        let mut a = c.madr & (ram_mask & !3);
         let rd = |b: &Bus, a: u32| {
             u32::from_le_bytes(b.ram[a as usize..a as usize + 4].try_into().unwrap())
         };
+        // Contiguous ROM transfers can go straight into guest memory.
+        if ch == 5 && c.to_ram() && step == 4 && words <= (ram_mask + 1 - a) / 4 {
+            if let Some(board) = &mut b.expansion {
+                let end = a + words * 4;
+                board.dma_into(&mut b.ram[a as usize..end as usize]);
+                b.dma.ch[ch].madr = end & ram_mask;
+                if c.mode() == dma::Mode::Slice {
+                    b.dma.ch[ch].bcr &= 0xffff;
+                }
+                return Some(words);
+            }
+        }
         for i in 0..words {
             if ch == 6 {
                 let v = if i + 1 == words {
                     0xFF_FFFF
                 } else {
-                    a.wrapping_sub(4) & 0x1F_FFFF
+                    a.wrapping_sub(4) & ram_mask
                 };
                 b.ram[a as usize..a as usize + 4].copy_from_slice(&v.to_le_bytes());
             } else if c.to_ram() {
@@ -551,6 +640,7 @@ impl Emulator {
                     2 => b.gpu.read_data(),
                     3 => b.cdrom.dma_read(),
                     4 => b.spu.dma_read(),
+                    5 => b.expansion.as_mut().map_or(0, |device| device.dma_read()),
                     _ => 0,
                 };
                 b.ram[a as usize..a as usize + 4].copy_from_slice(&v.to_le_bytes());
@@ -563,7 +653,7 @@ impl Emulator {
                     _ => {}
                 }
             }
-            a = a.wrapping_add(step) & 0x1F_FFFC;
+            a = a.wrapping_add(step) & (ram_mask & !3);
         }
         b.dma.ch[ch].madr = a;
         if c.mode() == dma::Mode::Slice {

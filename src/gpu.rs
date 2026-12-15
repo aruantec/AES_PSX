@@ -327,7 +327,7 @@ fn texel_at(
     let u = (u & !(wx * 8)) | ((ox & wx) * 8);
     let v = (v & !(wy * 8)) | ((oy & wy) * 8);
     let tx = ((tpage & 0xF) * 64) as usize;
-    let ty = if tpage & 0x10 != 0 { 256usize } else { 0 };
+    let ty = (((tpage & 16) << 4) | ((tpage & 0x800) >> 2)) as usize;
     let (u, v) = ((u & 0xFF) as usize, (v & 0xFF) as usize);
     let depth = (tpage >> 7) & 3;
     let c = match depth {
@@ -336,21 +336,21 @@ fn texel_at(
                 (
                     (u & 3) * 4,
                     ((clut & 0x3F) * 16) as usize,
-                    ((clut >> 6) & 0x1FF) as usize,
+                    ((clut >> 6) & ((vram.len() / VRAM_W - 1) as u32)) as usize,
                 )
             } else {
                 (
                     (u & 1) * 8,
                     ((clut & 0x3F) * 16) as usize,
-                    ((clut >> 6) & 0x1FF) as usize,
+                    ((clut >> 6) & ((vram.len() / VRAM_W - 1) as u32)) as usize,
                 )
             };
-            let w = vram[((ty + v) & (VRAM_H - 1)) * VRAM_W
+            let w = vram[((ty + v) & ((vram.len() / VRAM_W) - 1)) * VRAM_W
                 + ((tx + u / if depth == 0 { 4 } else { 2 }) & (VRAM_W - 1))];
             let idx = ((w >> shift) & if depth == 0 { 0xF } else { 0xFF }) as usize;
-            vram[(cy * VRAM_W + cx + idx) & (VRAM_W * VRAM_H - 1)]
+            vram[(cy * VRAM_W + cx + idx) & (vram.len() - 1)]
         }
-        _ => vram[((ty + v) & (VRAM_H - 1)) * VRAM_W + ((tx + u) & (VRAM_W - 1))],
+        _ => vram[((ty + v) & ((vram.len() / VRAM_W) - 1)) * VRAM_W + ((tx + u) & (VRAM_W - 1))],
     };
     if c == 0 {
         None
@@ -607,6 +607,16 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// System 12 exposes a second 512-line bank for textures and palettes.
+    pub fn enable_arcade_vram(&mut self) {
+        self.vram.resize(VRAM_W * 1024, 0);
+    }
+
+    #[inline]
+    fn vram_height(&self) -> usize {
+        self.vram.len() / VRAM_W
+    }
+
     pub fn new() -> Self {
         Self {
             vram: vec![0; VRAM_W * VRAM_H],
@@ -666,7 +676,7 @@ impl Gpu {
             x0,
             y0,
             (x0 + w).min(VRAM_W as u32),
-            (y0 + h).min(VRAM_H as u32),
+            (y0 + h).min(self.vram_height() as u32),
         )
     }
 
@@ -711,7 +721,7 @@ impl Gpu {
         if self.render_scale <= 1 {
             return;
         }
-        for y in y0..y1.min(VRAM_H as u32) {
+        for y in y0..y1.min(self.vram_height() as u32) {
             for x in x0..x1.min(VRAM_W as u32) {
                 let (x, y) = (x as usize, y as usize);
                 self.mirror_hires_pixel(x, y, self.vram[y * VRAM_W + x]);
@@ -742,13 +752,13 @@ impl Gpu {
         if self.render_scale > 1 && !self.hw_render {
             let scale = self.render_scale;
             let width = VRAM_W * scale;
-            self.hires_vram.resize(VRAM_W * VRAM_H * scale * scale, 0);
-            for y in 0..VRAM_H {
+            self.hires_vram.resize(self.vram.len() * scale * scale, 0);
+            for y in 0..self.vram_height() {
                 for x in 0..VRAM_W {
                     self.mirror_hires_pixel(x, y, self.vram[y * VRAM_W + x]);
                 }
             }
-            debug_assert_eq!(self.hires_vram.len(), width * VRAM_H * scale);
+            debug_assert_eq!(self.hires_vram.len(), width * self.vram_height() * scale);
         }
     }
 
@@ -841,7 +851,7 @@ impl Gpu {
     /// exempt.) Games such as G-Darius and MGS rely on this to keep
     /// palettes/textures alive under video strips. Coordinates wrap.
     fn write_xfer_pixel(&mut self, x: usize, y: usize, color: u16) {
-        let (x, y) = (x & (VRAM_W - 1), y & (VRAM_H - 1));
+        let (x, y) = (x & (VRAM_W - 1), y & (self.vram_height() - 1));
         if self.mask_check && self.vram[y * VRAM_W + x] & 0x8000 != 0 {
             return;
         }
@@ -849,7 +859,7 @@ impl Gpu {
     }
 
     fn write_native_pixel(&mut self, x: usize, y: usize, color: u16) {
-        let index = (y * VRAM_W + x) & (VRAM_W * VRAM_H - 1);
+        let index = (y * VRAM_W + x) & (self.vram.len() - 1);
         self.vram[index] = color;
         self.mirror_hires_pixel(index % VRAM_W, index / VRAM_W, color);
     }
@@ -863,9 +873,9 @@ impl Gpu {
         let clamp = |v: i32, hi: i32| v.clamp(0, hi - 1) as u16;
         let r = (
             clamp(x0, VRAM_W as i32),
-            clamp(y0, VRAM_H as i32),
+            clamp(y0, self.vram_height() as i32),
             clamp(x1, VRAM_W as i32),
-            clamp(y1, VRAM_H as i32),
+            clamp(y1, self.vram_height() as i32),
         );
         if r.2 < r.0 || r.3 < r.1 {
             return;
@@ -880,13 +890,13 @@ impl Gpu {
             return;
         }
         let tx = (tpage & 0xF) * 64;
-        let ty = if tpage & 0x10 != 0 { 256u16 } else { 0 };
+        let ty = (((tpage & 16) << 4) | ((tpage & 0x800) >> 2)) & (self.vram_height() as u16 - 1);
         let depth = (tpage >> 7) & 3;
         let tw = [64u16, 128, 256, 256][depth as usize];
         let mut areas = vec![(tx, ty, (tx + tw - 1).min(1023), ty + 255)];
         if depth <= 1 {
             let cx = (clut & 0x3F) * 16;
-            let cy = (clut >> 6) & 0x1FF;
+            let cy = (clut >> 6) & (self.vram_height() as u16 - 1);
             areas.push((cx, cy, (cx + if depth == 0 { 15 } else { 255 }).min(1023), cy));
         }
         // Only the dirty tiles this draw can sample are resolved and
@@ -910,7 +920,7 @@ impl Gpu {
 
     /// Copy of a VRAM rect (clamped to the 1024x512 array), row-major.
     pub fn rect_data(&self, x0: u16, y0: u16, x1: u16, y1: u16) -> Arc<Vec<u16>> {
-        let (x1, y1) = ((x1 as usize).min(VRAM_W), (y1 as usize).min(VRAM_H));
+        let (x1, y1) = ((x1 as usize).min(VRAM_W), (y1 as usize).min(self.vram_height()));
         let (x0, y0) = ((x0 as usize).min(x1), (y0 as usize).min(y1));
         let mut d = Vec::with_capacity(x1.saturating_sub(x0) * y1.saturating_sub(y0));
         for y in y0..y1 {
@@ -988,7 +998,7 @@ impl Gpu {
         // with a full-screen flat quad) overwrites every pending prim it
         // fully covers — they were never observed (any read or texture
         // use would have flushed them), so their raster work is dead.
-        if let Some((x0, y0, x1, y1)) = Self::opaque_cover(&prim) {
+        if let Some((x0, y0, x1, y1)) = self.opaque_cover(&prim) {
             self.discard_pending_covered_by_rect(x0, y0, x1, y1);
         }
         self.dirty_raster_rect(x0, y0, x1, y1);
@@ -1004,7 +1014,7 @@ impl Gpu {
     /// The native rect (exclusive end) an opaque prim overwrites
     /// completely: untextured, not semi-transparent, no mask check, and
     /// an axis-aligned rectangle (sprite or 4-corner quad), clipped.
-    fn opaque_cover(p: &HwPrim) -> Option<(usize, usize, usize, usize)> {
+    fn opaque_cover(&self, p: &HwPrim) -> Option<(usize, usize, usize, usize)> {
         let f = p.flags;
         if f & (hw_flags::TEXTURED | hw_flags::SEMITRANS | hw_flags::MASK_CHECK | hw_flags::LINE) != 0
             || p.n != 4
@@ -1022,7 +1032,7 @@ impl Gpu {
         let cx0 = x0.max(p.clip[0] as i32).max(0);
         let cy0 = y0.max(p.clip[1] as i32).max(0);
         let cx1 = x1.min(p.clip[2] as i32).min(VRAM_W as i32);
-        let cy1 = y1.min(p.clip[3] as i32).min(VRAM_H as i32);
+        let cy1 = y1.min(p.clip[3] as i32).min(self.vram_height() as i32);
         (cx1 > cx0 && cy1 > cy0).then_some((cx0 as usize, cy0 as usize, cx1 as usize, cy1 as usize))
     }
 
@@ -1059,7 +1069,7 @@ impl Gpu {
     /// Native VRAM footprint a deferred prim touches when rasterized —
     /// its destination (vertex bbox ∩ draw clip) plus, if textured, the
     /// texture page and CLUT row it samples. Inclusive coords.
-    fn pending_footprint(p: &HwPrim) -> [(i32, i32, i32, i32); 3] {
+    fn pending_footprint(&self, p: &HwPrim) -> [(i32, i32, i32, i32); 3] {
         const NONE: (i32, i32, i32, i32) = (1, 1, 0, 0);
         let n = (p.n as usize).clamp(1, 4);
         let pad = (p.flags & hw_flags::LINE != 0) as i32;
@@ -1075,13 +1085,13 @@ impl Gpu {
             return [dst, NONE, NONE];
         }
         let tx = (p.tpage as i32 & 0xF) * 64;
-        let ty = if p.tpage & 0x10 != 0 { 256 } else { 0 };
+        let ty = ((((p.tpage & 16) << 4) | ((p.tpage & 0x800) >> 2)) as i32) & (self.vram_height() as i32 - 1);
         let depth = (p.tpage >> 7) & 3;
         let tw = [64, 128, 256, 256][depth as usize];
         let page = (tx, ty, tx + tw - 1, ty + 255);
         let clut = if depth <= 1 {
             let cx = (p.clut as i32 & 0x3F) * 16;
-            let cy = (p.clut as i32 >> 6) & 0x1FF;
+            let cy = (p.clut as i32 >> 6) & (self.vram_height() as i32 - 1);
             (cx, cy, cx + if depth == 0 { 15 } else { 255 }, cy)
         } else {
             NONE
@@ -1104,7 +1114,7 @@ impl Gpu {
         let last = self
             .pending_native
             .iter()
-            .rposition(|p| Self::pending_footprint(p)[..parts].iter().any(|&a| hit(a)));
+            .rposition(|p| self.pending_footprint(p)[..parts].iter().any(|&a| hit(a)));
         if let Some(i) = last {
             self.flush_pending_prefix(i + 1);
         }
@@ -1117,7 +1127,7 @@ impl Gpu {
         if w == 0 || h == 0 {
             return;
         }
-        if x + w > VRAM_W as u32 || y + h > VRAM_H as u32 {
+        if x + w > VRAM_W as u32 || y + h > self.vram_height() as u32 {
             self.flush_pending_native();
         } else {
             let r = (x as i32, y as i32, (x + w - 1) as i32, (y + h - 1) as i32);
@@ -1143,9 +1153,9 @@ impl Gpu {
         for p in pending {
             let flags = p.flags;
             let x0 = (p.clip[0] as i32).clamp(0, 1023) as u32;
-            let y0 = (p.clip[1] as i32).clamp(0, 511) as u32;
+            let y0 = (p.clip[1] as i32).clamp(0, self.vram_height() as i32 - 1) as u32;
             let x1 = (p.clip[2] as i32 - 1).clamp(x0 as i32, 1023) as u32;
-            let y1 = (p.clip[3] as i32 - 1).clamp(y0 as i32, 511) as u32;
+            let y1 = (p.clip[3] as i32 - 1).clamp(y0 as i32, self.vram_height() as i32 - 1) as u32;
             self.regs[1] = (p.tpage as u32 & 0x9FF)
                 | if flags & hw_flags::DITHER != 0 {
                     1 << 9
@@ -1244,7 +1254,7 @@ impl Gpu {
     /// inside its rectangle, so those deferred CPU raster jobs are dead.
     /// Keep partial overlaps for an eventual readback.
     fn discard_pending_covered_by_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
-        if x0 >= x1 || y0 >= y1 || x1 > VRAM_W || y1 > VRAM_H {
+        if x0 >= x1 || y0 >= y1 || x1 > VRAM_W || y1 > self.vram_height() {
             return;
         }
         self.pending_native.retain(|p| {
@@ -1322,10 +1332,10 @@ impl Gpu {
             let done = total - left;
             let px = x as usize + (done % w as u32) as usize;
             let py = y as usize + (done / w as u32) as usize;
-            let lo = self.vram[(py * VRAM_W + px) & (VRAM_W * VRAM_H - 1)] as u32;
+            let lo = self.vram[(py * VRAM_W + px) & (self.vram.len() - 1)] as u32;
             let px2 = x as usize + ((done + 1) % w as u32) as usize;
             let py2 = y as usize + ((done + 1) / w as u32) as usize;
-            let hi = self.vram[(py2 * VRAM_W + px2) & (VRAM_W * VRAM_H - 1)] as u32;
+            let hi = self.vram[(py2 * VRAM_W + px2) & (self.vram.len() - 1)] as u32;
             self.vram_rd = Some((x, y, w, _h, left.saturating_sub(2), total));
             return lo | (hi << 16);
         }
@@ -1360,7 +1370,7 @@ impl Gpu {
                 Some((x, y, w, _h, left - 2, total))
             } else {
                 if self.hw_render {
-                    let (x1, y1) = ((x + w).min(VRAM_W as u16), (y + _h).min(VRAM_H as u16));
+                    let (x1, y1) = ((x + w).min(VRAM_W as u16), (y + _h).min(self.vram_height() as u16));
                     let data = self.rect_data(x, y, x1, y1);
                     self.hw_ops.push(HwOp::Resolve {
                         x0: x,
@@ -1481,9 +1491,9 @@ impl Gpu {
                     ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3)
                 };
                 let x = (yx & 0x3F0) as u16;
-                let y = ((yx >> 16) & 0x1FF) as u16;
+                let y = ((yx >> 16) & (self.vram_height() as u32 - 1)) as u16;
                 let w = (((wh & 0x3FF) + 0xF) & !0xF).max(0x10) as u16;
-                let h = (wh >> 16 & 0x1FF).max(1) as u16;
+                let h = (wh >> 16 & (self.vram_height() as u32 - 1)).max(1) as u16;
                 if self.hw_render {
                     self.discard_pending_covered_by_rect(
                         x as usize,
@@ -1514,9 +1524,9 @@ impl Gpu {
                 let yx = self.gp0_params[0];
                 let wh = self.gp0_params[1];
                 let w = ((((wh & 0xFFFF) as u16).wrapping_sub(1)) & 0x3FF) + 1;
-                let h = ((((wh >> 16) as u16).wrapping_sub(1)) & 0x1FF) + 1;
+                let h = ((((wh >> 16) as u16).wrapping_sub(1)) & (self.vram_height() as u16 - 1)) + 1;
                 let x = (yx & 0x3FF) as u16;
-                let y = ((yx >> 16) & 0x1FF) as u16;
+                let y = ((yx >> 16) & (self.vram_height() as u32 - 1)) as u16;
                 let words = (w as u32 * h as u32 + 1) & !1;
                 if self.gp0_cmd >> 24 == 0xA0 {
                     if self.hw_render {
@@ -1540,18 +1550,18 @@ impl Gpu {
                 let d = self.gp0_params[1];
                 let wh = self.gp0_params[2];
                 let sx = (s & 0x3FF) as usize;
-                let sy = ((s >> 16) & 0x1FF) as usize;
+                let sy = ((s >> 16) & (self.vram_height() as u32 - 1)) as usize;
                 let dx = (d & 0x3FF) as usize;
-                let dy = ((d >> 16) & 0x1FF) as usize;
+                let dy = ((d >> 16) & (self.vram_height() as u32 - 1)) as usize;
                 let w = ((((wh & 0xFFFF) as u16).wrapping_sub(1)) & 0x3FF) as usize + 1;
-                let h = ((((wh >> 16) as u16).wrapping_sub(1)) & 0x1FF) as usize + 1;
+                let h = ((((wh >> 16) as u16).wrapping_sub(1)) & (self.vram_height() as u16 - 1)) as usize + 1;
                 self.flush_pending_rect(sx as u32, sy as u32, w as u32, h as u32, false);
                 self.flush_pending_rect(dx as u32, dy as u32, w as u32, h as u32, true);
                 // copy via a bounce (regions may overlap)
                 let mut tmp = Vec::with_capacity(w * h);
                 for yy in 0..h {
                     for xx in 0..w {
-                        tmp.push(self.vram[((sy + yy) & (VRAM_H - 1)) * VRAM_W + ((sx + xx) & (VRAM_W - 1))]);
+                        tmp.push(self.vram[((sy + yy) & (self.vram_height() - 1)) * VRAM_W + ((sx + xx) & (VRAM_W - 1))]);
                     }
                 }
                 for yy in 0..h {
@@ -1560,7 +1570,7 @@ impl Gpu {
                     }
                 }
                 if self.hw_render {
-                    let (x1, y1) = ((dx + w).min(VRAM_W) as u16, (dy + h).min(VRAM_H) as u16);
+                    let (x1, y1) = ((dx + w).min(VRAM_W) as u16, (dy + h).min(self.vram_height()) as u16);
                     let data = self.rect_data(dx as u16, dy as u16, x1, y1);
                     self.hw_ops.push(HwOp::Resolve {
                         x0: dx as u16,
@@ -1693,7 +1703,7 @@ impl Gpu {
                     y0 = y0.min(q.y);
                     y1 = y1.max(q.y);
                 }
-                x1 - x0 >= VRAM_W as i32 || y1 - y0 >= VRAM_H as i32
+                x1 - x0 >= VRAM_W as i32 || y1 - y0 >= self.vram_height() as i32
             };
             if !quad {
                 if !oversize([&v[0], &v[1], &v[2]]) {
@@ -1811,7 +1821,7 @@ impl Gpu {
             0x18 => (16, 16),
             _ => {
                 let wh = p[i];
-                ((wh & 0x3FF) as i32, ((wh >> 16) & 0x1FF) as i32)
+                ((wh & 0x3FF) as i32, ((wh >> 16) & (self.vram_height() as u32 - 1)) as i32)
             }
         };
         let raw = cmd & 0x01 != 0;
@@ -1915,10 +1925,10 @@ impl Gpu {
         let (vram_w, vram_h) = if self.render_hires {
             (
                 VRAM_W as i32 * self.render_scale as i32,
-                VRAM_H as i32 * self.render_scale as i32,
+                self.vram_height() as i32 * self.render_scale as i32,
             )
         } else {
-            (VRAM_W as i32, VRAM_H as i32)
+            (VRAM_W as i32, self.vram_height() as i32)
         };
         if maxx - minx >= vram_w || maxy - miny >= vram_h {
             return;
@@ -2189,7 +2199,7 @@ impl Gpu {
             let width = VRAM_W * self.render_scale;
             self.hires_vram[y as usize * width + x as usize]
         } else {
-            self.vram[(y as usize * VRAM_W + x as usize) & (VRAM_W * VRAM_H - 1)]
+            self.vram[(y as usize * VRAM_W + x as usize) & (self.vram.len() - 1)]
         };
         blend_px(dst, src, tpage)
     }
@@ -2205,9 +2215,9 @@ impl Gpu {
         };
         let mut clip = (
             ((e3 & 0x3FF) * scale) as i32,
-            (((e3 >> 10) & 0x1FF) * scale) as i32,
+            (((e3 >> 10) & (self.vram_height() as u32 - 1)) * scale) as i32,
             ((e4 & 0x3FF) * scale) as i32,
-            (((e4 >> 10) & 0x1FF) * scale) as i32,
+            (((e4 >> 10) & (self.vram_height() as u32 - 1)) * scale) as i32,
         );
         if self.render_hires && !self.display_24bpp() {
             // Only regions that can ever be displayed need enhanced
@@ -2225,9 +2235,9 @@ impl Gpu {
 
     fn put(&mut self, x: i32, y: i32, mut c: u16) {
         let (width, height) = if self.render_hires {
-            (VRAM_W * self.render_scale, VRAM_H * self.render_scale)
+            (VRAM_W * self.render_scale, self.vram_height() * self.render_scale)
         } else {
-            (VRAM_W, VRAM_H)
+            (VRAM_W, self.vram_height())
         };
         if x < 0 || x >= width as i32 || y < 0 || y >= height as i32 {
             return;
@@ -2292,7 +2302,7 @@ impl Gpu {
             0x05 => {
                 // display area start
                 self.disp_x = (v & 0x3FF) as u16;
-                self.disp_y = ((v >> 10) & 0x1FF) as u16;
+                self.disp_y = ((v >> 10) & (self.vram_height() as u32 - 1)) as u16;
                 self.note_display();
             }
             0x06 => {
@@ -2388,7 +2398,7 @@ impl Gpu {
         let (dx, dy) = (self.disp_x as usize, self.disp_y as usize);
         if scale > 1 {
             let hires_w = VRAM_W * scale;
-            let hires_h = VRAM_H * scale;
+            let hires_h = self.vram_height() * scale;
             let hires = &self.hires_vram;
             let expand = |band: &mut [u32], y0: usize| {
                 for (ly, px_row) in band.chunks_exact_mut(w).enumerate() {
@@ -2428,7 +2438,7 @@ impl Gpu {
             return (w, h);
         }
         for y in 0..h {
-            let row = ((dy + y) & (VRAM_H - 1)) * VRAM_W;
+            let row = ((dy + y) & (self.vram_height() - 1)) * VRAM_W;
             let o = &mut out[y * w..(y + 1) * w];
             if self.display_24bpp() {
                 for (x, px) in o.iter_mut().enumerate() {

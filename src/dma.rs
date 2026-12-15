@@ -80,6 +80,7 @@ impl Dma {
         match p & 0x7F {
             0x70 => self.dpcr,
             0x74 => self.dicr | ((self.irq_out() as u32) << 31),
+            0x70..=0x7f => 0,
             o => {
                 let c = &self.ch[(o >> 4) as usize];
                 match o & 0xF {
@@ -103,6 +104,7 @@ impl Dma {
                 self.dicr = (v & 0x00FF_803F) | flags;
                 self.update_irq();
             }
+            0x70..=0x7f => {}
             o => {
                 let i = (o >> 4) as usize;
                 match o & 0xF {
@@ -202,6 +204,16 @@ impl Dma {
 #[cfg(test)]
 mod tests {
     use super::Dma;
+
+    #[test]
+    fn reserved_control_offsets_do_not_select_an_eighth_channel() {
+        let mut dma = Dma::new();
+        for addr in [0x1f80_10f8, 0x1f80_10fc] {
+            dma.write32(addr, u32::MAX);
+            assert_eq!(dma.read32(addr), 0);
+        }
+        assert_eq!(dma.pending, 0);
+    }
 
     #[test]
     fn completion_flag_remains_in_master_irq_after_channel_mask_is_disabled() {

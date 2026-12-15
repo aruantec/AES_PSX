@@ -260,7 +260,7 @@ pub struct Sio {
     sio1_mode: u16,
     sio1_baud: u16,
     /// Earliest cycle any timed event fires (fast-path for tick).
-    next_event: u64,
+    pub(crate) next_event: u64,
 }
 
 impl Sio {
