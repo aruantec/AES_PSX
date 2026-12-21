@@ -3,7 +3,7 @@ name = "aruanpsx"
 version = "0.1.0"
 edition = "2024"
 description = "PlayStation (PSX) emulator core — standalone library, embeddable via the Core trait"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 cranelift-frontend = { version = "0.137.0", optional = true }

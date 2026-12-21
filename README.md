@@ -26,6 +26,25 @@ notes).
   queue with adaptive resampling to the host device rate
 - Real BIOS boot of retail discs, verified with Crash Bandicoot: Warped
 
+When no BIOS file is specified, the GPU player and real-BIOS tests use
+`PSX_BIOS` first, then the AES data folder
+`AES_Oxide/Emulators/PSX/AruanPSX/bios` under the local application data
+directory (`%LOCALAPPDATA%` on Windows). The folder lookup accepts raw
+512 KiB files and prefers names containing `scph` or `bios` in alphabetical order.
+
+## MDEC timing
+
+The output DMA model uses the 9,000 colour macroblocks per second in
+[Sony's File Formats, table 1-5](https://psx.arthus.net/sdk/Psy-Q/DOCS/Devrefs/Filefrmt.pdf#page=36).
+At 33,868,800 CPU cycles per second, a 16 by 240 strip takes 56,448
+cycles in either colour format. The model assumes six monochrome 8 by 8
+blocks take the same time as one colour macroblock. It estimates steady
+playback throughput. Startup latency and bus contention have not been
+measured on a console.
+
+Run `cargo test --lib mdec` to check DMA completion for a full strip
+and for the same data drained in chunks of up to 32 words.
+
 ## GPU Player
 
 Use `play_gpu` for hardware rendering, audio, and gamepad support:
@@ -81,4 +100,14 @@ set `PSX_BIOS` and `PSX_GAME` to run the real BIOS/disc test.
 
 ## License
 
-MIT
+Copyright (c) 2026 aruantec
+
+The original code in this revision is available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You can use, modify
+and share it for noncommercial purposes under those terms. Include the
+[license text or its URL](https://polyformproject.org/licenses/noncommercial/1.0.0)
+and any required notices when sharing copies.
+
+For commercial use outside the license, contact [aruantec](https://www.aruantec.com/).
+Earlier releases retain their original terms. Third-party material remains
+under its own licenses.

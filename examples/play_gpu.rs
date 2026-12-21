@@ -26,7 +26,8 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
-const DEFAULT_BIOS: &str = "F:/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN";
+#[path = "../support/bios.rs"]
+mod bios;
 const SRC_RATE: f64 = 44_100.0;
 const AUDIO_RING_CAP: usize = 65_536;
 const AUDIO_RING_MASK: usize = AUDIO_RING_CAP - 1;
@@ -996,9 +997,8 @@ impl GpuPresenter {
 // ---- hardware PSX renderer ------------------------------------------
 // Replays the core's recorded op stream onto the host GPU: native VRAM
 // lives in an R16Uint texture for texel reads, polygons rasterize into
-// an RGBA8 scaled target. This is the same split Beetle-PSX HW and
-// DuckStation use — native domain for texture/CPU data, scaled domain
-// for rendered output.
+// a scaled RGBA8 target. CPU reads and texture coordinates stay in
+// native VRAM units regardless of the presentation scale.
 
 const RESOLVE_F: u32 = 1 << 13; // frontend-internal flag
 
@@ -2615,7 +2615,7 @@ fn main() {
         );
         std::process::exit(1);
     };
-    let bios_path = pos.get(1).map(|s| s.as_str()).unwrap_or(DEFAULT_BIOS);
+    let bios_path = bios::path(pos.get(1).map(|s| s.as_str())).expect(bios::MISSING);
     let mut emulator = Emulator::new(std::fs::read(bios_path).expect("read BIOS"));
     emulator.set_dynarec_enabled(dynarec);
     emulator.set_hw_render(internal_scale > 1 && !sw_render);

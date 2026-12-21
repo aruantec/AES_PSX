@@ -597,6 +597,7 @@ impl Emulator {
         }
         let words = b.dma.word_count(ch);
 
+        let mut cost = words;
         if ch == 1 {
             // MDEC-out: the transfer proceeds only while the MDEC has
             // decoded output. A channel enabled with an idle MDEC has no
@@ -609,6 +610,10 @@ impl Emulator {
             if b.mdec.out_len() < words as usize {
                 return None;
             }
+            // Data moves now, but defer completion until the decoder
+            // could have produced the strip. Bus-speed completion lets
+            // Galerians refill its buffers before the GPU consumes them.
+            cost = b.mdec.out_dma_cycles(words);
         }
         let mut a = c.madr & (ram_mask & !3);
         let rd = |b: &Bus, a: u32| {
@@ -659,15 +664,7 @@ impl Emulator {
         if c.mode() == dma::Mode::Slice {
             b.dma.ch[ch].bcr &= 0xFFFF;
         }
-        if ch == 1 {
-            // Output is decoded up front, but the real transfer is paced
-            // by the MDEC's decode rate - completing at bus speed (~14x
-            // too fast) let double-buffered strip uploaders (Galerians)
-            // refill both buffers before the GPU upload of the first,
-            // so half of every movie frame repeated stale columns.
-            return Some(words * b.mdec.out_cycles_per_word());
-        }
-        Some(words)
+        Some(cost)
     }
 
     // ---- snapshot hooks (see snapshot.rs) ----

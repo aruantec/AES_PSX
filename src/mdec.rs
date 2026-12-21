@@ -114,18 +114,34 @@ impl Mdec {
         self.out.len()
     }
 
-    /// CPU cycles the MDEC needs per output word at the current depth
-    /// — 448 cycles per decoded 8x8 block (DuckStation's measured
-    /// rate). A block yields 8 words at 4bpp and 16 at 8bpp; a colour
-    /// macroblock (6 blocks, 2688 cycles) yields 192 words at 24bpp
-    /// and 128 at 15bpp.
+    // Sony PlayStation File Formats, "Decoding Speed", table 1-5.
+    // Model sustained throughput. Startup latency and bus contention
+    // aren't specified. Assume equal work per 8x8 block for mono.
+    fn output_cycles(&self, words: u64) -> u64 {
+        const MACROBLOCKS_PER_SECOND: u64 = 9_000;
+        // One colour macroblock contains six transforms and 16x16
+        // pixels. Six mono blocks each produce 8x8 pixels.
+        let words_per_macroblock = match self.depth() {
+            0 => 6 * 8 * 8 * 4 / 32,
+            1 => 6 * 8 * 8 * 8 / 32,
+            2 => 16 * 16 * 24 / 32,
+            _ => 16 * 16 * 16 / 32, // 15-bit RGB packed in halfwords
+        };
+        (words * crate::timers::SYSCLK).div_ceil(MACROBLOCKS_PER_SECOND * words_per_macroblock)
+    }
+
+    /// Cost of a single isolated word, rounded up to a CPU cycle.
     pub fn out_cycles_per_word(&self) -> u32 {
-        match self.depth() {
-            0 => 448 / 8,
-            1 => 448 / 16,
-            2 => 2688 / 192,
-            _ => 2688 / 128,
-        }
+        self.output_cycles(1) as u32
+    }
+
+    /// Time to drain the next DMA slice. Difference the two FIFO
+    /// budgets so splitting a strip doesn't add a rounding error per
+    /// slice. The FIFO length already survives save and restore.
+    pub(crate) fn out_dma_cycles(&self, words: u32) -> u32 {
+        let queued = self.out.len() as u64;
+        let cycles = self.output_cycles(queued) - self.output_cycles(queued - u64::from(words));
+        u32::try_from(cycles).unwrap_or(u32::MAX)
     }
 
     pub fn write_cmd(&mut self, v: u32) {
@@ -440,24 +456,39 @@ mod tests {
         assert_eq!(m.read_stat() & (1 << 29), 0);
     }
 
-    /// MDEC-out DMA must complete at decode speed, not bus speed:
-    /// Galerians' double-buffered strip uploader refilled both
-    /// buffers before the GPU took the first, repeating stale columns
-    /// across half of every movie frame.
     #[test]
-    fn out_dma_is_paced_at_macroblock_decode_rate() {
-        let mut m = Mdec::new();
-        // 24bpp decode: one colour macroblock = 192 words, 2688 cycles.
-        m.write_cmd(0x3000_0000 | (2 << 27));
-        assert_eq!(192 * m.out_cycles_per_word(), 2688);
-        // 15bpp: 128 words per macroblock, same decode time.
-        m.write_ctrl(1 << 31);
-        m.write_cmd(0x3000_0000 | (3 << 27));
-        assert_eq!(128 * m.out_cycles_per_word(), 2688);
-        // 4bpp mono: one 8x8 block = 8 words, 448 cycles.
-        m.write_ctrl(1 << 31);
-        m.write_cmd(0x2000_0000);
-        assert_eq!(8 * m.out_cycles_per_word(), 448);
+    fn dma_paces_a_vertical_strip_in_all_output_formats() {
+        // A 320x240 frame at 30 Hz has 20 strips of 16x240 pixels.
+        // One strip takes 15 colour macroblocks or 90 mono transforms.
+        let strip_cycles = crate::timers::SYSCLK / (30 * 20);
+        for (depth, words) in [(0, 720), (1, 1440), (2, 2880), (3, 1920)] {
+            let mut emu = crate::Emulator::new(vec![0; 512 * 1024]);
+            emu.bus.mdec.write_ctrl(1 << 29);
+            emu.bus.mdec.write_cmd((1 << 29) | (depth << 27) | 90);
+            for _ in 0..90 {
+                emu.bus.mdec.write_cmd(0xfe00_0400);
+            }
+            assert_eq!(emu.bus.mdec.out_len(), words);
+            assert_eq!(u64::from(emu.bus.mdec.out_dma_cycles(words as u32)), strip_cycles);
+
+            // Split the strip at non-integral cycle boundaries. Verify
+            // CHCR stays busy until each scheduled completion.
+            emu.bus.dma.write32(0x70, 8 << 4);
+            while emu.bus.mdec.out_len() > 0 {
+                let count = emu.bus.mdec.out_len().min(32) as u32;
+                emu.bus.dma.write32(0x14, count);
+                emu.bus.dma.write32(0x18, (1 << 28) | (1 << 24));
+                emu.run_dma();
+                let end = emu.bus.dma.finishing[1].unwrap();
+                assert!(end > emu.cycles);
+                emu.bus.dma.tick(end - 1);
+                assert_ne!(emu.bus.dma.read32(0x18) & (1 << 24), 0);
+                emu.bus.dma.tick(end);
+                assert_eq!(emu.bus.dma.read32(0x18) & (1 << 24), 0);
+                emu.cycles = end;
+            }
+            assert_eq!(emu.cycles, strip_cycles, "depth {depth}");
+        }
     }
 
     #[test]

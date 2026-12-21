@@ -1,6 +1,8 @@
 //! Smoke tests — hand-assembled MIPS code in a synthetic "bios"
 //! image plus a real-BIOS test gated on the file being present.
 
+#[path = "../support/bios.rs"]
+mod bios;
 use aruanpsx::Emulator;
 
 /// Build a fake 512K BIOS blob: entry 0x0000 = the given code; rest
@@ -116,21 +118,29 @@ fn load_delay_slot_semantics() {
 }
 
 #[test]
-fn real_bios_boots_past_reset() {
-    let candidates = [
-        "F:/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN",
-        "/media/aruan/Data/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN",
-    ];
-    let (_path, bios) = match candidates
-        .iter()
-        .find_map(|p| std::fs::read(p).ok().map(|b| (*p, b)))
-    {
-        Some(x) => x,
-        None => {
-            eprintln!("skip: no bios at {:?}", candidates);
-            return;
-        }
+fn managed_bios_selection_is_stable_and_ignores_invalid_sizes() {
+    let dir = std::env::temp_dir().join(format!("aruanpsx-bios-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let image = |name: &str, size| {
+        std::fs::File::create(dir.join(name)).unwrap().set_len(size).unwrap();
     };
+    image("SCPH0000.BIN", 64);
+    assert_eq!(bios::from_dir(&dir), None);
+    image("a.bin", 512 * 1024);
+    image("scph5501.bin", 512 * 1024);
+    image("SCPH1001.BIN", 512 * 1024);
+    assert_eq!(bios::from_dir(&dir), Some(dir.join("SCPH1001.BIN")));
+    assert_eq!(bios::path(Some("custom.bin")), Some("custom.bin".into()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn real_bios_boots_past_reset() {
+    let Some(path) = bios::path(None) else {
+        eprintln!("skip: {}", bios::MISSING);
+        return;
+    };
+    let bios = std::fs::read(path).expect("read PSX BIOS");
     let mut emu = Emulator::new(bios);
     let mut mapped_exec = false;
     // ~2 seconds of emulated time

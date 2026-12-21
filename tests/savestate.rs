@@ -6,10 +6,9 @@
 
 use aruanpsx::{disc::Disc, Emulator};
 
-const BIOS: &[&str] = &[
-    "F:/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN",
-    "/media/aruan/Data/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN",
-];
+#[path = "../support/bios.rs"]
+mod bios;
+
 const GAME: &[&str] = &[
     "F:/Gaming/Games/Consoles/Playstation/PSX/Crash Bandicoot - Warped (USA)/Crash Bandicoot - Warped (USA).cue",
     "/media/aruan/Data/Gaming/Games/Consoles/Playstation/PSX/Crash Bandicoot - Warped (USA)/Crash Bandicoot - Warped (USA).cue",
@@ -23,7 +22,7 @@ fn find(env: &str, list: &[&str]) -> Option<String> {
         .find(|p| std::path::Path::new(p).exists())
 }
 
-fn machine(bios: &str, game: &str) -> Emulator {
+fn machine(bios: &std::path::Path, game: &str) -> Emulator {
     let mut emu = Emulator::new(std::fs::read(bios).unwrap());
     emu.insert_disc(Disc::load(std::path::Path::new(game)).unwrap());
     emu.fast_boot_disc();
@@ -49,8 +48,8 @@ fn run(emu: &mut Emulator, frames: u32) -> Vec<i16> {
 
 #[test]
 fn restore_then_run_matches_straight_run() {
-    let (Some(bios), Some(game)) = (find("PSX_BIOS", BIOS), find("PSX_GAME", GAME)) else {
-        eprintln!("skip: BIOS or game image not found");
+    let (Some(bios), Some(game)) = (bios::path(None), find("PSX_GAME", GAME)) else {
+        eprintln!("skip: {}. Set PSX_GAME to a disc image.", bios::MISSING);
         return;
     };
     let mut emu = machine(&bios, &game);
@@ -91,8 +90,8 @@ fn restore_then_run_matches_straight_run() {
 
 #[test]
 fn corrupt_or_foreign_states_are_rejected_without_touching_the_machine() {
-    let (Some(bios), Some(game)) = (find("PSX_BIOS", BIOS), find("PSX_GAME", GAME)) else {
-        eprintln!("skip: BIOS or game image not found");
+    let (Some(bios), Some(game)) = (bios::path(None), find("PSX_GAME", GAME)) else {
+        eprintln!("skip: {}. Set PSX_GAME to a disc image.", bios::MISSING);
         return;
     };
     let mut emu = machine(&bios, &game);

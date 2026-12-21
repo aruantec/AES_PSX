@@ -5,10 +5,9 @@
 
 use aruanpsx::{disc::Disc, Emulator};
 
-const BIOS: &[&str] = &[
-    "F:/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN",
-    "/media/aruan/Data/Games/Emulators/Playstation/PSX/Duckstation/Bios/SCPH1001.BIN",
-];
+#[path = "../support/bios.rs"]
+mod bios;
+
 const GAME: &[&str] = &[
     "F:/Gaming/Games/Consoles/Playstation/PSX/Crash Bandicoot - Warped (USA)/Crash Bandicoot - Warped (USA).cue",
     "/media/aruan/Data/Gaming/Games/Consoles/Playstation/PSX/Crash Bandicoot - Warped (USA)/Crash Bandicoot - Warped (USA).cue",
@@ -24,8 +23,8 @@ fn find(env: &str, list: &[&str]) -> Option<String> {
 
 #[test]
 fn bios_boots_disc_into_game() {
-    let (Some(bios), Some(game)) = (find("PSX_BIOS", BIOS), find("PSX_GAME", GAME)) else {
-        eprintln!("skip: BIOS or game image not found");
+    let (Some(bios), Some(game)) = (bios::path(None), find("PSX_GAME", GAME)) else {
+        eprintln!("skip: {}. Set PSX_GAME to a disc image.", bios::MISSING);
         return;
     };
     let mut emu = Emulator::new(std::fs::read(&bios).unwrap());
