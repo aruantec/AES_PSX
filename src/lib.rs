@@ -8,6 +8,16 @@
 //! - Devices advance with the CPU's cycle count; the video model
 //!   produces scanline/blanking edges for timers, GPUSTAT and VBlank.
 //! - Save-state hooks for the warm-boot snapshot cache (`snapshot.rs`).
+//!
+//! ## Smart HD Text
+//!
+//! Call [`Emulator::set_smart_hd_text`] between frames or launch the host
+//! with `PSX_SMART_HD_TEXT=1`. The standalone `play_gpu` example also accepts
+//! `--smart-hd-text` with `--res=4x`. At 2x and above, the hardware draw stream
+//! smooths runs of small paletted glyphs while retaining their original
+//! colors and placement. Precomposed captions and video are left alone.
+//! This is a heuristic. Short labels may be skipped and rows of similar
+//! icons can resemble lettering.
 
 pub mod bus;
 pub mod cdrom;
@@ -105,9 +115,13 @@ pub struct Emulator {
 impl Emulator {
     /// `bios` must be a raw 512 KiB dump.
     pub fn new(bios: Vec<u8>) -> Self {
+        let mut bus = Bus::new(bios);
+        if std::env::var("PSX_SMART_HD_TEXT").as_deref() == Ok("1") {
+            bus.gpu.set_smart_hd_text(true);
+        }
         Self {
             cpu: Cpu::new(),
-            bus: Bus::new(bios),
+            bus,
             cycles: 0,
             video: Video::new(),
             arcade_fast_cpu: false,
@@ -155,6 +169,18 @@ impl Emulator {
 
     pub fn hw_render(&self) -> bool {
         self.bus.gpu.hw_render()
+    }
+
+    /// Smooth recognized bitmap lettering in the host GPU stream at 2x and above.
+    /// Set between frames. Defaults to off unless PSX_SMART_HD_TEXT=1 at startup.
+    /// This is a presentation preference and is never part of a savestate.
+    pub fn set_smart_hd_text(&mut self, enabled: bool) {
+        self.bus.gpu.set_smart_hd_text(enabled);
+    }
+
+    /// The requested preference, including while using a native-resolution fallback.
+    pub fn smart_hd_text(&self) -> bool {
+        self.bus.gpu.smart_hd_text()
     }
 
     /// Sub-pixel vertex precision (PGXP-style wobble fix) for the

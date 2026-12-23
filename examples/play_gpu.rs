@@ -2608,7 +2608,7 @@ fn main() {
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let Some(cue) = pos.first() else {
         eprintln!(
-            "usage: play_gpu <game.cue> [bios.bin] [--fast] [--dynarec] [--mute] [--res=2x|4x|6x|8x|WIDTHxHEIGHT] [--texture-filter=nearest|bilinear] [--crt=on|off] [--pad-start-code=N] [--pad-select-code=N]"
+            "usage: play_gpu <game.cue> [bios.bin] [--fast] [--dynarec] [--mute] [--res=2x|4x|6x|8x|WIDTHxHEIGHT] [--smart-hd-text] [--texture-filter=nearest|bilinear] [--crt=on|off] [--pad-start-code=N] [--pad-select-code=N]"
         );
         eprintln!(
             "Use --window-size=WIDTHxHEIGHT to resize only the window; press C to toggle CRT."
@@ -2619,6 +2619,9 @@ fn main() {
     let mut emulator = Emulator::new(std::fs::read(bios_path).expect("read BIOS"));
     emulator.set_dynarec_enabled(dynarec);
     emulator.set_hw_render(internal_scale > 1 && !sw_render);
+    if args.iter().any(|arg| arg == "--smart-hd-text") {
+        emulator.set_smart_hd_text(true);
+    }
     emulator.set_pgxp(pgxp);
     if !emulator.set_internal_resolution_scale(internal_scale) {
         eprintln!("internal resolution scale {internal_scale}x is unsupported");

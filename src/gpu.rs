@@ -16,6 +16,8 @@
 use std::sync::Arc;
 use std::collections::HashMap;
 
+mod smart_text;
+
 const VRAM_W: usize = 1024;
 const VRAM_H: usize = 512;
 const PENDING_NATIVE_LIMIT: usize = 32_768;
@@ -524,6 +526,7 @@ pub struct Gpu {
     hw_render: bool,
     /// Recorded op stream, drained by the backend each frame.
     hw_ops: Vec<HwOp>,
+    smart_text: Option<smart_text::Detector>,
     /// Hardware-rasterized primitives not yet resolved to native VRAM.
     /// They are rasterized on demand before a CPU-visible read/write.
     pending_native: Vec<HwPrim>,
@@ -626,6 +629,7 @@ impl Gpu {
             suppress_hires_mirror: false,
             hw_render: false,
             hw_ops: Vec::new(),
+            smart_text: None,
             pending_native: Vec::new(),
             pending_epoch: 0,
             raster_dirty: DirtyTiles::default(),
@@ -775,7 +779,7 @@ impl Gpu {
         }
         self.hw_render = on;
         self.rebuild_hires_surface();
-        self.hw_ops.clear();
+        self.clear_recording();
         self.raster_dirty.clear();
     }
 
@@ -816,9 +820,34 @@ impl Gpu {
         self.precise.clear();
     }
 
+    pub fn set_smart_hd_text(&mut self, enabled: bool) {
+        if enabled != self.smart_hd_text() {
+            self.smart_text = enabled.then(smart_text::Detector::default);
+        }
+    }
+
+    pub fn smart_hd_text(&self) -> bool {
+        self.smart_text.is_some()
+    }
+
+    fn clear_recording(&mut self) {
+        self.hw_ops.clear();
+        if let Some(text) = &mut self.smart_text {
+            text.clear();
+        }
+    }
+
     /// Drain recorded ops for the backend to replay this frame.
     pub fn take_hw_ops(&mut self) -> Vec<HwOp> {
-        std::mem::take(&mut self.hw_ops)
+        let mut ops = std::mem::take(&mut self.hw_ops);
+        let scaled = self.render_scale > 1 && !self.display_24bpp();
+        if let Some(text) = &mut self.smart_text {
+            if scaled {
+                text.enhance(&mut ops);
+            }
+            text.clear();
+        }
+        ops
     }
 
     /// Display crop in native VRAM coords for the backend's scanout.
@@ -993,6 +1022,11 @@ impl Gpu {
             clip: [cx0 as i16, cy0 as i16, (cx1 + 1) as i16, (cy1 + 1) as i16],
             uv_bounds: [u0 as i16, v0 as i16, u1 as i16, v1 as i16],
         };
+        // Capture at draw time, after texture hazards and before a later
+        // CLUT change. Pending native rasterization keeps the original draw.
+        if self.render_scale > 1 && let Some(text) = &mut self.smart_text {
+            text.observe(self.hw_ops.len(), &prim, &self.vram);
+        }
         self.hw_ops.push(HwOp::Prim(prim));
         // An opaque rectangle (the BIOS/many games clear the back buffer
         // with a full-screen flat quad) overwrites every pending prim it
@@ -3327,7 +3361,7 @@ impl Gpu {
         self.odd_line = r.bool();
         self.seen_display = (r.u32(), r.u32(), r.u32(), r.u32());
         // Transient recording / precision state is rebuilt from scratch.
-        self.hw_ops.clear();
+        self.clear_recording();
         self.pending_native.clear();
         self.raster_dirty.clear();
         self.precise.clear();
