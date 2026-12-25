@@ -789,6 +789,9 @@ impl Cpu {
         if self.gte.sxy_precise.is_empty() {
             return;
         }
+        if let Some(trace) = &mut bus.gpu.model_trace {
+            trace.project(&self.gte);
+        }
         for e in self.gte.sxy_precise.drain(..) {
             bus.gpu.note_precise(e.0, e.1, e.2, e.3);
         }

@@ -526,6 +526,7 @@ pub struct Gpu {
     hw_render: bool,
     /// Recorded op stream, drained by the backend each frame.
     hw_ops: Vec<HwOp>,
+    pub(crate) model_trace: Option<Box<crate::models::dump::Trace>>,
     smart_text: Option<smart_text::Detector>,
     /// Hardware-rasterized primitives not yet resolved to native VRAM.
     /// They are rasterized on demand before a CPU-visible read/write.
@@ -629,6 +630,7 @@ impl Gpu {
             suppress_hires_mirror: false,
             hw_render: false,
             hw_ops: Vec::new(),
+            model_trace: None,
             smart_text: None,
             pending_native: Vec::new(),
             pending_epoch: 0,
@@ -818,6 +820,9 @@ impl Gpu {
     pub(crate) fn rotate_precise(&mut self) {
         std::mem::swap(&mut self.precise, &mut self.precise_prev);
         self.precise.clear();
+        if let Some(trace) = &mut self.model_trace {
+            trace.rotate();
+        }
     }
 
     pub fn set_smart_hd_text(&mut self, enabled: bool) {
@@ -831,10 +836,25 @@ impl Gpu {
     }
 
     fn clear_recording(&mut self) {
+        self.model_trace = None;
         self.hw_ops.clear();
         if let Some(text) = &mut self.smart_text {
             text.clear();
         }
+    }
+
+    /// Optional host-only recording. Re-enable after renderer changes or a state load.
+    pub fn set_model_capture(&mut self, enabled: bool) {
+        if enabled && self.hw_render {
+            self.model_trace.get_or_insert_with(|| Box::new(crate::models::dump::Trace::new(&self.vram)));
+        } else {
+            self.model_trace = None;
+        }
+    }
+
+    /// Take the original geometry before draining or enhancing the hardware ops.
+    pub fn take_model_frame(&mut self) -> Option<crate::models::dump::ModelFrame> {
+        self.model_trace.as_mut()?.finish(&self.hw_ops)
     }
 
     /// Drain recorded ops for the backend to replay this frame.
@@ -1026,6 +1046,9 @@ impl Gpu {
         // CLUT change. Pending native rasterization keeps the original draw.
         if self.render_scale > 1 && let Some(text) = &mut self.smart_text {
             text.observe(self.hw_ops.len(), &prim, &self.vram);
+        }
+        if let Some(trace) = &mut self.model_trace {
+            trace.observe(self.hw_ops.len(), &prim, self.off_x, self.off_y);
         }
         self.hw_ops.push(HwOp::Prim(prim));
         // An opaque rectangle (the BIOS/many games clear the back buffer

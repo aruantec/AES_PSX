@@ -26,6 +26,8 @@ pub mod disc;
 pub mod dma;
 mod dynarec;
 pub mod gpu;
+pub mod textures;
+pub mod models;
 pub mod gte;
 pub mod irq;
 pub mod iso;

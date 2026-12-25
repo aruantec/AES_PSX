@@ -32,6 +32,27 @@ When no BIOS file is specified, the GPU player and real-BIOS tests use
 directory (`%LOCALAPPDATA%` on Windows). The folder lookup accepts raw
 512 KiB files and prefers names containing `scph` or `bios` in alphabetical order.
 
+## Dumping original 3D geometry in AES
+
+Select the GPU renderer at 2× or above, then enable **Dump textures & models**
+in the capture panel. The switch is per session and works with replacements
+disabled. **Open models** opens the current game's `dump/models` directory.
+Keep the OBJ and matching MTL together. Materials reference texture PNGs
+one directory above them in `dump`.
+
+- `scene-*.obj` contains triangles matched to PlayStation GTE projections.
+  Import the OBJ with object splitting enabled to select disconnected
+  pieces individually. A character can span multiple pieces.
+- `field-*.obj` contains original geometry for matched field parts when
+  the optional FFVIII field pack and an identifiable pose are available.
+  The numbers correspond to part IDs in the pack's `geometry.tsv`.
+
+These are static poses. GTE capture cannot reliably recover hidden faces,
+software-projected models, sprites, video or game-specific animation rigs.
+The recorder samples periodically and skips repeated geometry. Slow storage
+can drop samples. Up to 256 new OBJ files are written per game session.
+Existing files are preserved.
+
 ## MDEC timing
 
 The output DMA model uses the 9,000 colour macroblocks per second in

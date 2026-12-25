@@ -366,6 +366,18 @@ impl Gte {
 
     // ---------------- commands ----------------
 
+    /// Called only during a dump, before the next COP2 write. Both RTPS
+    /// and RTPT leave their inputs and the rotation/translation intact.
+    pub(crate) fn dump_vertex(&self, vi: usize) -> ([i16; 3], [f32; 3]) {
+        let local = std::array::from_fn(|i| self.v(vi, i) as i16);
+        let view = std::array::from_fn(|i| {
+            let acc = (self.tr(i) << 12) + (0..3)
+                .map(|j| self.mat(0, i, j) * i64::from(local[j])).sum::<i64>();
+            acc as f32 / 4096.
+        });
+        (local, view)
+    }
+
     /// One RTPS pass on vertex vi. `depth` runs the DQA/DQB→IR0 tail
     /// (RTPT does it only for the last vertex).
     fn rtps(&mut self, vi: usize, sf: u32, lm: bool, depth: bool) {
